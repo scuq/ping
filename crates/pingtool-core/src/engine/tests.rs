@@ -204,6 +204,22 @@ fn transitions(snapshot: &Snapshot) -> Vec<(State, State)> {
 }
 
 #[test]
+fn send_deviation_at_the_last_bucket_boundary() {
+    use crate::snapshot::SendDeviation::{AtLeast, AtMost};
+
+    for (delay_us, expected) in [
+        (6_299, AtMost(6_300)),
+        (6_300, AtLeast(6_300)),
+        (50_000, AtLeast(6_300)),
+    ] {
+        let mut rig = rig(&[A]);
+        rig.clock.advance(Duration::from_micros(delay_us));
+        let diag = rig.snap().diag;
+        assert_eq!(diag.send_dev_percentile_us(100.0), Some(expected));
+    }
+}
+
+#[test]
 fn add_and_first_reply() {
     let mut rig = rig(&[A]);
     let row = rig.row(0);
@@ -313,6 +329,8 @@ fn late_reply_counts_as_late_and_stays_lost() {
     let snapshot = rig.snap();
     let row = &snapshot.rows[0];
     assert_eq!((row.lost, row.late, row.received), (1, 1, 0));
+    assert_eq!(snapshot.diag.active, 1, "the second probe is still active");
+    assert_eq!(snapshot.diag.peak_retained, 1);
     assert_eq!(row.last_rtt_us, None);
     assert_eq!(snapshot.diag.foreign, 0);
 
@@ -328,7 +346,9 @@ fn probe_is_removed_after_the_time_for_late_replies() {
     assert_eq!(rig.core.probes.len(), 1);
     rig.run(1000 + LATE_GRACE.as_millis() as u64 + 20);
     assert_eq!(rig.core.probes.len(), 0);
-    assert_eq!(rig.snap().diag.outstanding, 0);
+    let diag = rig.snap().diag;
+    assert_eq!((diag.active, diag.outstanding), (0, 0));
+    assert_eq!((diag.peak_active, diag.peak_retained), (1, 1));
 }
 
 #[test]
@@ -691,6 +711,8 @@ fn send_error_is_a_lost_probe_with_the_reason() {
     assert_eq!((row.sent, row.lost), (1, 1));
     assert_eq!(row.state, State::Degraded);
     assert!(rig.core.probes.is_empty());
+    assert_eq!(rig.core.diag.send_errors, 1);
+    assert_eq!(rig.core.diag.peak_active, 0);
     let host = &rig.core.hosts[&HostId(1)];
     assert_eq!(
         host.stats.last_error.as_deref(),
@@ -719,6 +741,8 @@ fn icmp_error_is_a_lost_probe_with_the_reason() {
         row.reason.as_deref(),
         Some("Destination Host Unreachable from 192.0.2.254")
     );
+    assert_eq!(rig.core.diag.active, 0);
+    assert_eq!(rig.core.diag.peak_retained, 1);
     // The timeout of that probe does not count a second lost probe.
     rig.answered = rig.sent().len();
     rig.run(900);
@@ -1031,6 +1055,51 @@ fn shutdown_drops_engine_state_before_deferred_backend_cleanup() {
     );
     release_cleanup.send(()).unwrap();
     caller.join().unwrap();
+}
+
+#[test]
+fn first_snapshot_includes_initial_hosts_and_logs_immediate_transitions() {
+    let dir = std::env::temp_dir().join(format!("pingtool-first-event-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    for enabled in [false, true] {
+        let backend = FakeBackend::for_thread();
+        // The missing IPv6 socket changes the state while the host is being added.
+        backend.state.lock().unwrap().info.v6 = None;
+        let mut settings = Settings::default();
+        settings.log.csv = enabled;
+        settings.resolve.reverse = false;
+        let (published, first) = bounded(1);
+        let engine = Engine::launch(
+            backend,
+            FakeClock::new(),
+            settings,
+            vec![config(A), config("2001:db8::1")],
+            Some(dir.clone()),
+            Box::new(move || {
+                let _ = published.try_send(());
+            }),
+        )
+        .unwrap();
+        // The clock never advances to the second publish deadline.
+        first.recv_timeout(Duration::from_secs(5)).unwrap();
+        let snapshot = engine.snapshot();
+        engine.shutdown();
+        assert_eq!(snapshot.seq, 1);
+        assert_eq!(snapshot.rows.len(), 2);
+        assert_eq!(
+            transitions(&snapshot),
+            [(State::Pending, State::Unresolved)]
+        );
+        if enabled {
+            let file = std::fs::read_dir(&dir).unwrap().next().unwrap().unwrap();
+            let csv = std::fs::read_to_string(file.path()).unwrap();
+            assert_eq!(csv.lines().count(), 2);
+            assert!(csv.contains(",PENDING,UNRESOLVED,"));
+        } else {
+            assert!(!dir.exists());
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

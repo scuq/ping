@@ -52,6 +52,15 @@ pub const SEND_DEV_BUCKETS: usize = 64;
 /// Width of one bucket of [`Diag::send_dev`] in microseconds.
 pub const SEND_DEV_BUCKET_US: u64 = 100;
 
+/// What a histogram bucket tells us about a send time difference, in microseconds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SendDeviation {
+    /// Upper bound of a regular bucket.
+    AtMost(u64),
+    /// Lower bound of the open-ended last bucket.
+    AtLeast(u64),
+}
+
 /// Diagnostic values of the engine.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Diag {
@@ -69,6 +78,14 @@ pub struct Diag {
     pub send_again: u64,
     /// Probes that wait for a reply or for the end of the time for late replies.
     pub outstanding: u32,
+    /// Requests that have neither completed nor timed out.
+    pub active: u32,
+    /// Largest number of requests active at the same time.
+    pub peak_active: u32,
+    /// Largest number of expired requests retained to recognize late replies.
+    pub peak_retained: u32,
+    /// Requests that the operating system did not accept.
+    pub send_errors: u64,
     /// Histogram of the difference between the send time and the planned time, since the
     /// start of the engine. Bucket `i` counts the sends with a difference from `i * 100 us`
     /// to less than `(i + 1) * 100 us`. The last bucket also counts all larger differences.
@@ -85,28 +102,33 @@ impl Default for Diag {
             clock_step: 0,
             send_again: 0,
             outstanding: 0,
+            active: 0,
+            peak_active: 0,
+            peak_retained: 0,
+            send_errors: 0,
             send_dev: [0; SEND_DEV_BUCKETS],
         }
     }
 }
 
 impl Diag {
-    /// Returns the upper limit in microseconds of the bucket that holds the percentile `p`
-    /// (0 to 100) of the send time differences. Returns `None` before the first send.
-    pub fn send_dev_percentile_us(&self, p: f64) -> Option<u64> {
+    /// Returns a bound for percentile `p` (0 to 100) of the send time differences.
+    /// Returns `None` before the first send.
+    pub fn send_dev_percentile_us(&self, p: f64) -> Option<SendDeviation> {
         let total: u64 = self.send_dev.iter().sum();
         if total == 0 {
             return None;
         }
         let rank = ((p / 100.0) * total as f64).ceil().max(1.0) as u64;
         let mut seen = 0;
-        for (i, count) in self.send_dev.iter().enumerate() {
+        let last = SEND_DEV_BUCKETS - 1;
+        for (i, count) in self.send_dev[..last].iter().enumerate() {
             seen += count;
             if seen >= rank {
-                return Some((i as u64 + 1) * SEND_DEV_BUCKET_US);
+                return Some(SendDeviation::AtMost((i as u64 + 1) * SEND_DEV_BUCKET_US));
             }
         }
-        Some(SEND_DEV_BUCKETS as u64 * SEND_DEV_BUCKET_US)
+        Some(SendDeviation::AtLeast(last as u64 * SEND_DEV_BUCKET_US))
     }
 }
 
@@ -192,14 +214,16 @@ mod tests {
 
     #[test]
     fn send_dev_percentiles() {
+        use SendDeviation::{AtLeast, AtMost};
+
         let mut diag = Diag::default();
         assert_eq!(diag.send_dev_percentile_us(50.0), None);
         diag.send_dev[0] = 98;
         diag.send_dev[3] = 1;
         diag.send_dev[SEND_DEV_BUCKETS - 1] = 1;
-        assert_eq!(diag.send_dev_percentile_us(50.0), Some(100));
-        assert_eq!(diag.send_dev_percentile_us(98.0), Some(100));
-        assert_eq!(diag.send_dev_percentile_us(99.0), Some(400));
-        assert_eq!(diag.send_dev_percentile_us(100.0), Some(6400));
+        assert_eq!(diag.send_dev_percentile_us(50.0), Some(AtMost(100)));
+        assert_eq!(diag.send_dev_percentile_us(98.0), Some(AtMost(100)));
+        assert_eq!(diag.send_dev_percentile_us(99.0), Some(AtMost(400)));
+        assert_eq!(diag.send_dev_percentile_us(100.0), Some(AtLeast(6300)));
     }
 }

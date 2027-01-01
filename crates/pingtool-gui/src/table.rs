@@ -8,9 +8,12 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::net::IpAddr;
+use std::sync::Arc;
 use std::time::SystemTime;
 
-use egui::{Align, Layout, Modifiers, Pos2, Rect, Sense, Ui, Vec2};
+use egui::{
+    Align, Layout, Modifiers, Pos2, Rect, Sense, Ui, UiBuilder, Vec2, emath::GuiRounding as _,
+};
 use egui_extras::{Column as Width, TableBuilder};
 use pingtool_core::model::{DEFAULT_COLUMNS, StateSettings};
 use pingtool_core::snapshot::SPARK_LEN;
@@ -234,25 +237,31 @@ pub fn target_ip(row: &RowSnapshot) -> (&str, Option<IpAddr>) {
 }
 
 /// Returns the width of `text` in `font` in points.
-fn text_width(ui: &Ui, text: &str, font: egui::FontId) -> f32 {
+fn text_width(ui: &Ui, text: impl Into<String>, font: egui::FontId) -> f32 {
     ui.fonts_mut(|f| {
-        f.layout_no_wrap(text.to_owned(), font, egui::Color32::PLACEHOLDER)
+        f.layout_no_wrap(text.into(), font, egui::Color32::PLACEHOLDER)
             .size()
             .x
     })
 }
 
-/// Returns the start width of `column`: the header with the sort triangle, or the widest
-/// value, plus the cell padding.
+/// Returns the start width and the minimum width in a narrow window. Measure
+/// the header, fixed templates and state labels just once for both widths.
 ///
 /// The function measures text. Call it only when the columns or the hosts change, never
 /// for each snapshot.
-fn fit_width(ui: &Ui, column: Column, rows: &[RowSnapshot]) -> f32 {
+fn fit_widths(ui: &Ui, column: Column, rows: &[RowSnapshot]) -> (f32, f32) {
     let body = egui::TextStyle::Body.resolve(ui.style());
     let mono = egui::TextStyle::Monospace.resolve(ui.style());
     let text_height = ui.text_style_height(&egui::TextStyle::Body);
     let triangle = text_height * 0.45 + 4.0 + ui.spacing().item_spacing.x;
     let header = text_width(ui, column.header(), body.clone()) + triangle;
+    let width = |content: f32| {
+        (header.max(content) + CELL_PAD)
+            .min(column.max_fit() + CELL_PAD)
+            .max(MIN_WIDTH)
+            .ceil()
+    };
     let content = match column {
         Column::State => {
             let label = semantics::REGISTRY
@@ -267,41 +276,75 @@ fn fit_width(ui: &Ui, column: Column, rows: &[RowSnapshot]) -> f32 {
         Column::Target | Column::TargetIp | Column::Label | Column::Name => {
             let cap = column.max_fit();
             let mut widest: f32 = 0.0;
+            let mut longest_ipv4 = "";
+            let mut previous = None;
             for row in rows {
                 let text = match column {
                     Column::Label => row.label.as_deref().unwrap_or(format::MISSING),
                     Column::Name => row.rev_name.as_deref().unwrap_or(format::MISSING),
                     _ => &row.target,
                 };
-                widest = widest.max(text_width(ui, text, body.clone()));
+                if previous == Some(text) {
+                    continue;
+                }
+                previous = Some(text);
+                // IPv4 literals have three dots and tabular digits. Shape the
+                // longest one once, instead of laying out thousands of addresses.
+                if matches!(column, Column::Target | Column::TargetIp)
+                    && text.parse::<std::net::Ipv4Addr>().is_ok()
+                {
+                    if text.len() > longest_ipv4.len() {
+                        longest_ipv4 = text;
+                    }
+                    continue;
+                }
+                // The bundled font uses tabular digits. Let egui reuse the layout
+                // of numbered hostnames and IPv6 addresses with the same pattern.
+                // Keep user labels and reverse DNS results literal.
+                let template = if matches!(column, Column::Target | Column::TargetIp) {
+                    text.replace(|c: char| c.is_ascii_digit(), "0")
+                } else {
+                    text.to_owned()
+                };
+                widest = widest.max(text_width(ui, template, body.clone()));
                 if widest >= cap {
                     break;
                 }
             }
-            widest
+            if !longest_ipv4.is_empty() && widest < cap {
+                widest = widest.max(text_width(ui, longest_ipv4, body.clone()));
+            }
+            return (width(widest), width(0.0).max(TEXT_MIN));
         }
         Column::Ip => {
-            let cap = column.max_fit();
-            let mut widest = text_width(ui, "000.000.000.000", mono.clone());
+            const IPV4: &str = "000.000.000.000";
+            let minimum = width(text_width(ui, IPV4, mono.clone()));
+            // The address column uses monospace. Only the longest formatted
+            // IPv6 address can need more space than the IPv4 template.
+            let mut longest = String::new();
             let mut buf = String::new();
             for addr in rows.iter().filter_map(|r| r.addr) {
-                buf.clear();
-                let _ = write!(buf, "{addr}");
-                widest = widest.max(text_width(ui, &buf, mono.clone()));
-                if widest >= cap {
-                    break;
+                if addr.is_ipv6() {
+                    buf.clear();
+                    let _ = write!(buf, "{addr}");
+                    if buf.len() > longest.len() {
+                        longest.clone_from(&buf);
+                    }
                 }
             }
-            widest
+            let start = if longest.len() > IPV4.len() {
+                width(text_width(ui, longest, mono))
+            } else {
+                minimum
+            };
+            return (start, minimum);
         }
         _ => column
             .template()
             .map_or(0.0, |t| text_width(ui, t, mono.clone())),
     };
-    (header.max(content) + CELL_PAD)
-        .min(column.max_fit() + CELL_PAD)
-        .max(MIN_WIDTH)
-        .ceil()
+    let fixed = width(content);
+    (fixed, fixed)
 }
 
 /// Returns the columns for the keys of `ui.columns`. An unknown key is ignored. If no key
@@ -519,7 +562,46 @@ pub struct View {
     pub ids: Vec<HostId>,
     built: Option<BuiltFor>,
     position: HashMap<HostId, usize>,
+    rtt_keys: Vec<u64>,
     buf: String,
+}
+
+/// Sort compact keys instead of repeatedly looking up two large snapshot rows.
+/// The engine publishes in increasing HostId order, so the low 32 bits (the
+/// row index) break ties by ID even after filtering. Fall back to the general
+/// comparator if the input does not have that order or a key would not fit.
+fn sort_rtt(
+    order: &mut [usize],
+    rows: &[RowSnapshot],
+    ascending: bool,
+    keys: &mut Vec<u64>,
+) -> bool {
+    if rows.len() > u32::MAX as usize {
+        return false;
+    }
+    keys.clear();
+    keys.reserve(order.len());
+    let mut last = None;
+    for &index in order.iter() {
+        let row = &rows[index];
+        if last.is_some_and(|id| id >= row.id) {
+            return false;
+        }
+        last = Some(row.id);
+        // Reserve the highest key for missing values in both directions.
+        let key = match row.last_rtt_us {
+            None => u32::MAX,
+            Some(u32::MAX) => return false,
+            Some(us) if ascending => us,
+            Some(us) => u32::MAX - 1 - us,
+        };
+        keys.push((u64::from(key) << 32) | index as u64);
+    }
+    keys.sort_unstable();
+    for (index, &key) in order.iter_mut().zip(keys.iter()) {
+        *index = key as u32 as usize;
+    }
+    true
 }
 
 impl View {
@@ -572,16 +654,20 @@ impl View {
             self.order = order;
         } else {
             self.order.clear();
+            self.order.reserve(rows.len());
             self.order.extend(
                 rows.iter()
                     .enumerate()
                     .filter(|(_, row)| filter.matches(row, &needle, buf))
                     .map(|(index, _)| index),
             );
-            // A stable sort with the HostId as the last key: equal rows keep their position.
-            self.order.sort_by(|&a, &b| {
-                compare(&rows[a], &rows[b], sort).then(rows[a].id.cmp(&rows[b].id))
-            });
+            if sort.column != Column::Rtt
+                || !sort_rtt(&mut self.order, rows, sort.ascending, &mut self.rtt_keys)
+            {
+                self.order.sort_by(|&a, &b| {
+                    compare(&rows[a], &rows[b], sort).then(rows[a].id.cmp(&rows[b].id))
+                });
+            }
         }
         self.ids.clear();
         self.ids
@@ -857,8 +943,8 @@ pub struct Table {
     fit: Fit,
     /// A new value gives the table new start widths: the user widths and the fits.
     generation: u64,
-    /// The state of each host in the last snapshot, to find state changes.
-    last_states: HashMap<HostId, State>,
+    /// States in snapshot order, independent of the current view and sort.
+    last_states: Vec<(HostId, State)>,
     /// The hosts that changed their state, and the time of the change.
     changed_at: HashMap<HostId, std::time::Instant>,
     /// The snapshot of `last_states`.
@@ -896,7 +982,7 @@ impl Table {
             widths: BTreeMap::new(),
             fit: Fit::default(),
             generation: 0,
-            last_states: HashMap::new(),
+            last_states: Vec::new(),
             changed_at: HashMap::new(),
             seq_of_states: 0,
             seq_of_selection_check: 0,
@@ -989,7 +1075,6 @@ impl Table {
             }
         }
         let dark = ui.visuals().dark_mode;
-        let now = SystemTime::now();
 
         self.update_fit(ui, snapshot);
         let starts = self.start_widths(ui.available_width(), ui.spacing().item_spacing.x);
@@ -1008,9 +1093,6 @@ impl Table {
             .resizable(true)
             .sense(Sense::click())
             .cell_layout(Layout::left_to_right(Align::Center));
-        if let Some(index) = scroll_to {
-            builder = builder.scroll_to_row(index, None);
-        }
         for (column, &start) in self.columns.iter().zip(&starts) {
             builder = builder.column(match column {
                 // The State column never changes its width.
@@ -1019,7 +1101,7 @@ impl Table {
                 _ => Width::initial(start).at_least(MIN_WIDTH).clip(true),
             });
         }
-        let mut measured = vec![0.0f32; self.columns.len()];
+        let mut measured = vec![Rect::NOTHING; self.columns.len()];
         let mut fit_request: Option<Option<Column>> = None;
 
         let mut clicked_header = None;
@@ -1037,12 +1119,18 @@ impl Table {
             spark_scale_ms,
             ..
         } = self;
-        let spark_scale_us = spark_scale_ms.saturating_mul(1000);
+        let mut cells = Cells {
+            buf,
+            layouts: Default::default(),
+            thresholds,
+            now: SystemTime::now(),
+            spark_scale_us: spark_scale_ms.saturating_mul(1000),
+        };
         builder
             .header(row_height, |mut header| {
                 for (i, &column) in columns.iter().enumerate() {
                     header.col(|ui| {
-                        measured[i] = ui.max_rect().width();
+                        measured[i] = ui.max_rect();
                         let response = header_cell(ui, column, *sort);
                         if response.clicked() {
                             clicked_header = Some(column);
@@ -1070,11 +1158,13 @@ impl Table {
                     });
                 }
             })
-            .body(|body| {
-                body.rows(row_height, view.order.len(), |mut table_row| {
-                    let row = &snapshot.rows[view.order[table_row.index()]];
+            .body(|mut body| {
+                let ui = body.ui_mut();
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                let visible = visible_rows(ui, &measured, view.order.len(), row_height, scroll_to);
+                for (index, rect) in visible {
+                    let row = &snapshot.rows[view.order[index]];
                     let selected = selection.ids.contains(&row.id);
-                    table_row.set_selected(selected);
                     // A pause shows at once. The next snapshot shows the state that the
                     // engine applied.
                     let state = if stale {
@@ -1090,46 +1180,46 @@ impl Table {
                             / semantics::TRANSITION.as_secs_f32();
                         Some(semantics::transition_tint(state, dark, progress))
                     });
-                    for &column in columns.iter() {
-                        table_row.col(|ui| {
-                            if let Some(tint) = tint {
-                                let rect = ui.max_rect().expand2(0.5 * spacing);
-                                ui.painter().rect_filled(rect, 0.0, tint);
-                            }
-                            if column == Column::Spark {
-                                sparkline(ui, row, spark_scale_us);
-                            } else {
-                                cell(ui, column, row, state, thresholds, now, buf);
-                            }
-                            if stale {
-                                semantics::hatch(ui.painter(), ui.max_rect(), dark);
-                            }
-                        });
+                    let (mut line, response) = row_ui(ui, rect, index, row.id, selected);
+                    for (&column, header) in columns.iter().zip(&measured) {
+                        let bounds = Rect::from_x_y_ranges(header.x_range(), rect.y_range());
+                        let clip = ui.clip_rect().intersect(bounds);
+                        if !clip.is_positive() {
+                            continue;
+                        }
+                        line.set_clip_rect(clip);
+                        if let Some(tint) = tint {
+                            line.painter()
+                                .rect_filled(bounds.expand2(0.5 * spacing), 0.0, tint);
+                        }
+                        cell(&mut line, column, bounds, row, state, &mut cells);
+                        if stale {
+                            semantics::hatch(line.painter(), bounds, dark);
+                        }
                     }
-                    let response = table_row.response();
                     if response.clicked() {
                         clicked_row = Some(row.id);
                     }
                     // A right click opens the menu at once. On a selected row, the menu acts on
                     // the selection. On another row, it acts on that host only, and the
                     // selection stays.
-                    let (target, title) = if selected && selected_count > 1 {
-                        (
-                            MenuTarget::Selection,
-                            format!("{selected_count} selected hosts"),
-                        )
-                    } else if selected {
-                        (MenuTarget::Selection, row.target.to_string())
-                    } else {
-                        (MenuTarget::Host(row.id), row.target.to_string())
-                    };
                     response.context_menu(|ui| {
-                        if let Some(chosen) = context_menu(ui, &title) {
+                        let target = if selected {
+                            MenuTarget::Selection
+                        } else {
+                            MenuTarget::Host(row.id)
+                        };
+                        let title = if selected && selected_count > 1 {
+                            &format!("{selected_count} selected hosts")
+                        } else {
+                            row.target.as_ref()
+                        };
+                        if let Some(chosen) = context_menu(ui, title) {
                             action = Some((chosen, target));
                             ui.close();
                         }
                     });
-                });
+                }
             });
 
         if let Some(column) = clicked_header {
@@ -1143,7 +1233,7 @@ impl Table {
         // A resize ends when the user releases the pointer. Then the new width is kept.
         if pending_columns.is_none() && !ui.input(|i| i.pointer.any_down()) {
             for (i, &column) in self.columns.iter().enumerate() {
-                let width = measured[i].round();
+                let width = measured[i].width().round();
                 let resizable = column != Column::State && column != Column::Reason;
                 if resizable && width > 0.0 && (width - starts[i]).abs() > 0.5 {
                     self.widths.insert(column.key().to_owned(), width);
@@ -1184,20 +1274,34 @@ impl Table {
             return;
         }
         self.seq_of_states = snapshot.seq;
-        let at = std::time::Instant::now();
-        let first = self.last_states.is_empty();
-        if self.last_states.len() > snapshot.rows.len() {
-            // Hosts were removed.
-            let ids: HashSet<HostId> = snapshot.rows.iter().map(|r| r.id).collect();
-            self.last_states.retain(|id, _| ids.contains(id));
+        let rows = &snapshot.rows;
+        if self.last_states.is_empty() {
+            self.last_states
+                .extend(rows.iter().map(|r| (r.id, r.state)));
+            return;
         }
-        for row in &snapshot.rows {
-            let before = self.last_states.insert(row.id, row.state);
-            if !first
-                && let Some(before) = before
-                && semantics::highlights(before, row.state)
-            {
-                self.changed_at.insert(row.id, at);
+        // Most snapshots have the same hosts. Only changes in membership or
+        // order need a lookup by ID. A new host starts with its current state.
+        if self.last_states.len() != rows.len()
+            || self
+                .last_states
+                .iter()
+                .zip(rows)
+                .any(|((id, _), row)| *id != row.id)
+        {
+            let previous: HashMap<_, _> = self.last_states.drain(..).collect();
+            self.last_states.extend(
+                rows.iter()
+                    .map(|row| (row.id, previous.get(&row.id).copied().unwrap_or(row.state))),
+            );
+        }
+        let at = std::time::Instant::now();
+        for ((_, before), row) in self.last_states.iter_mut().zip(rows) {
+            if *before != row.state {
+                if semantics::highlights(*before, row.state) {
+                    self.changed_at.insert(row.id, at);
+                }
+                *before = row.state;
             }
         }
     }
@@ -1211,24 +1315,11 @@ impl Table {
         if self.fit.columns == self.columns && self.fit.rows == snapshot.rows.len() {
             return;
         }
-        let widths: Vec<f32> = self
+        let (widths, mins) = self
             .columns
             .iter()
-            .map(|&column| fit_width(ui, column, &snapshot.rows))
-            .collect();
-        let mins: Vec<f32> = self
-            .columns
-            .iter()
-            .map(|&column| {
-                let header = fit_width(ui, column, &[]);
-                match column {
-                    Column::Target | Column::TargetIp | Column::Label | Column::Name => {
-                        header.max(TEXT_MIN)
-                    }
-                    _ => header,
-                }
-            })
-            .collect();
+            .map(|&column| fit_widths(ui, column, &snapshot.rows))
+            .unzip();
         let starts = std::mem::take(&mut self.fit.starts);
         self.fit = Fit {
             columns: self.columns.clone(),
@@ -1413,30 +1504,170 @@ fn header_cell(ui: &mut Ui, column: Column, sort: Sort) -> egui::Response {
     }
 }
 
-/// Shows `text` right-aligned.
-fn right(ui: &mut Ui, text: egui::RichText) {
-    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-        ui.label(text);
-    });
+/// Reserve the full scroll range and return only the intersecting rows.
+/// Each position comes from the same origin, including keyboard navigation.
+fn visible_rows(
+    ui: &mut Ui,
+    headers: &[Rect],
+    count: usize,
+    height: f32,
+    scroll_to: Option<usize>,
+) -> impl Iterator<Item = (usize, Rect)> + use<> {
+    let start = ui.available_rect_before_wrap().min;
+    let right = headers.last().map_or(start.x, Rect::right);
+    let spacing = ui.spacing().item_spacing.y;
+    let stride = height + spacing;
+    let top = move |i: usize| start.y + i as f32 * stride;
+    let clip = ui.clip_rect();
+    let first = ((clip.top() - start.y) / stride).floor() as usize;
+    let end = ((clip.bottom() - start.y) / stride).ceil() as usize;
+    let size = Vec2::new(right - start.x, (count as f32 * stride - spacing).max(0.0));
+    ui.advance_cursor_after_rect(Rect::from_min_size(start, size));
+    if let Some(i) = scroll_to {
+        ui.scroll_to_rect(
+            Rect::from_x_y_ranges(start.x..=start.x, top(i)..=top(i + 1)),
+            None,
+        );
+    }
+    (first..end.min(count)).map(move |i| {
+        let y = top(i);
+        (i, Rect::from_x_y_ranges(start.x..=right, y..=y + height))
+    })
 }
 
-/// Draws one cell. `buf` is a text buffer that the function uses again for each cell.
+/// Share one horizontal Ui for ordinary labels. The row handles clicks in
+/// every column, including the empty parts of a cell. Its menu follows the
+/// host when live sorting moves the row.
+fn row_ui(
+    ui: &mut Ui,
+    rect: Rect,
+    index: usize,
+    host: HostId,
+    selected: bool,
+) -> (Ui, egui::Response) {
+    let id = ui.scope_id().with(("host", host));
+    let response = ui.interact(rect, id, Sense::click());
+    let background = rect.expand2(0.5 * ui.spacing().item_spacing).round_ui();
+    if index.is_multiple_of(2) {
+        ui.painter()
+            .rect_filled(background, 0.0, ui.visuals().faint_bg_color);
+    }
+    let mut line = ui.new_child(
+        UiBuilder::new()
+            .scope_id(id.with("cells"))
+            .max_rect(rect)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    if selected {
+        let selection = ui.visuals().selection;
+        ui.painter().rect_filled(background, 0.0, selection.bg_fill);
+        line.visuals_mut().override_text_color = Some(selection.stroke.color);
+    } else if response.hovered() {
+        ui.painter()
+            .rect_filled(background, 0.0, ui.visuals().widgets.hovered.bg_fill);
+    }
+    (line, response)
+}
+
+/// Adjacent rows often repeat addresses, reasons, counters and rounded RTT.
+/// Columns have one width and font per draw. Selection can change the text color
+/// from row to row, so include it in the layout key.
+struct Cells<'a> {
+    buf: &'a mut String,
+    layouts: [Option<CellLayout>; Column::ALL.len()],
+    thresholds: &'a StateSettings,
+    now: SystemTime,
+    spark_scale_us: u32,
+}
+
+struct CellLayout {
+    galley: Arc<egui::Galley>,
+    color: Option<egui::Color32>,
+    strong: bool,
+}
+
+fn value_label(
+    ui: &mut Ui,
+    bounds: Rect,
+    column: Column,
+    value: &str,
+    emphasis: Option<egui::Color32>,
+    muted: bool,
+    last: &mut Option<CellLayout>,
+) {
+    let color = emphasis.or_else(|| {
+        if muted {
+            Some(crate::theme::palette(ui.visuals().dark_mode).text_muted)
+        } else {
+            ui.visuals().override_text_color
+        }
+    });
+    let strong = emphasis.is_some();
+    let galley = if let Some(old) = last
+        && old.color == color
+        && old.strong == strong
+        && old.galley.text() == value
+    {
+        old.galley.clone()
+    } else {
+        let mut text = egui::RichText::new(value);
+        if column.monospace() {
+            text = text.monospace();
+        }
+        if let Some(color) = color {
+            text = text.color(color);
+        }
+        if strong {
+            text = text.strong();
+        }
+        let mut job = egui::text::LayoutJob::default();
+        if column.numeric() {
+            job.halign = Align::RIGHT;
+        } else {
+            job.wrap = egui::text::TextWrapping::truncate_at_width(bounds.width());
+        }
+        text.append_to(
+            &mut job,
+            ui.style(),
+            egui::FontSelection::Default,
+            ui.text_valign(),
+        );
+        let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+        *last = Some(CellLayout {
+            galley: galley.clone(),
+            color,
+            strong,
+        });
+        galley
+    };
+    let left = if column.numeric() {
+        bounds.right() - galley.size().x
+    } else {
+        bounds.left()
+    };
+    ui.add_space(left - ui.cursor().left());
+    ui.label(galley);
+}
+
+/// Draws one cell.
 ///
 /// `state` is the state to show. With an old snapshot it is `STALE`, so that no row shows a
 /// state as if it were current.
 fn cell(
     ui: &mut Ui,
     column: Column,
+    bounds: Rect,
     row: &RowSnapshot,
     state: State,
-    thresholds: &StateSettings,
-    now: SystemTime,
-    buf: &mut String,
+    cells: &mut Cells<'_>,
 ) {
+    let thresholds = cells.thresholds;
+    let buf = &mut *cells.buf;
     buf.clear();
     match column {
         Column::State => {
-            semantics::state_cell(ui, state).on_hover_ui(|ui| {
+            let mut cell = ui.new_child(UiBuilder::new().max_rect(bounds));
+            semantics::state_cell(&mut cell, state).on_hover_ui(|ui| {
                 ui.label(semantics::look(state).meaning);
                 let mut text = String::new();
                 semantics::thresholds(thresholds, &mut text);
@@ -1448,17 +1679,22 @@ fn cell(
             return;
         }
         Column::Spark => {
-            sparkline(ui, row, 0);
+            sparkline(ui, bounds, row, cells.spark_scale_us);
             return;
         }
         Column::StateSince => {
-            let age = now.duration_since(row.state_since).unwrap_or_default();
+            let age = cells
+                .now
+                .duration_since(row.state_since)
+                .unwrap_or_default();
             semantics::relative_age(age.as_secs(), buf);
-            let since = row.state_since;
-            ui.centered_and_justified(|ui| {
-                ui.label(buf.as_str()).on_hover_ui(|ui| {
-                    ui.label(format::rfc3339_local(since));
-                });
+            let mut cell = ui.new_child(
+                UiBuilder::new()
+                    .max_rect(bounds)
+                    .layout(Layout::centered_and_justified(egui::Direction::TopDown)),
+            );
+            cell.label(buf.as_str()).on_hover_ui(|ui| {
+                ui.label(format::rfc3339_local(row.state_since));
             });
             return;
         }
@@ -1469,7 +1705,8 @@ fn cell(
             } else {
                 egui::RichText::new(text)
             };
-            let response = ui.add(egui::Label::new(text).truncate());
+            let mut cell = ui.new_child(UiBuilder::new().max_rect(bounds));
+            let response = cell.add(egui::Label::new(text).truncate());
             if let Some(addr) = addr {
                 response.on_hover_ui(|ui| {
                     ui.label(format!("{} - IP {addr}", row.target));
@@ -1530,21 +1767,15 @@ fn cell(
             None => buf.push_str(format::MISSING),
         },
     }
-    let mut text = if column.monospace() {
-        egui::RichText::new(buf.as_str()).monospace()
-    } else {
-        egui::RichText::new(buf.as_str())
-    };
-    if let Some(color) = emphasis(column, row, state, thresholds, ui.visuals().dark_mode) {
-        text = text.color(color).strong();
-    } else if is_zero(column, row) {
-        text = text.color(crate::theme::palette(ui.visuals().dark_mode).text_muted);
-    }
-    if column.numeric() {
-        right(ui, text);
-    } else {
-        ui.add(egui::Label::new(text).truncate());
-    }
+    value_label(
+        ui,
+        bounds,
+        column,
+        buf,
+        emphasis(column, row, state, thresholds, ui.visuals().dark_mode),
+        is_zero(column, row),
+        &mut cells.layouts[column as usize],
+    );
 }
 
 /// Returns the color of a value that caused the state of the row, or `None`.
@@ -1613,12 +1844,9 @@ pub fn spark_scale(max_us: u32) -> u32 {
 /// - Positions without a result are empty above a faint base line.
 ///
 /// The tooltip shows the probe under the pointer and the scale.
-fn sparkline(ui: &mut Ui, row: &RowSnapshot, fixed_us: u32) {
-    let size = Vec2::new(
-        ui.available_width().max(SPARK_LEN as f32),
-        ui.available_height(),
-    );
-    let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
+fn sparkline(ui: &mut Ui, mut rect: Rect, row: &RowSnapshot, fixed_us: u32) {
+    rect.set_width(rect.width().max(SPARK_LEN as f32));
+    let response = ui.allocate_rect(rect, Sense::hover());
     let dark = ui.visuals().dark_mode;
     let palette = crate::theme::palette(dark);
     let rect = rect.shrink2(Vec2::new(2.0, 3.0));
@@ -1640,7 +1868,9 @@ fn sparkline(ui: &mut Ui, row: &RowSnapshot, fixed_us: u32) {
     };
     let step = rect.width() / SPARK_LEN as f32;
     let bar = (step - 1.0).max(1.0);
-    for (i, value) in row.spark.iter().enumerate().skip(SPARK_LEN - count) {
+    // Submit the bars in one paint-list access, keeping each bar's geometry.
+    let samples = row.spark.iter().enumerate().skip(SPARK_LEN - count);
+    painter.extend(samples.map(|(i, value)| {
         let left = rect.left() + i as f32 * step;
         let (height, color) = match value {
             // At least 2 points, so a small RTT is still visible. A larger RTT than a fixed
@@ -1655,8 +1885,8 @@ fn sparkline(ui: &mut Ui, row: &RowSnapshot, fixed_us: u32) {
             Pos2::new(left, rect.bottom() - height),
             Pos2::new(left + bar, rect.bottom()),
         );
-        painter.rect_filled(bar_rect, 0.0, color);
-    }
+        egui::Shape::rect_filled(bar_rect, 0.0, color)
+    }));
     response.on_hover_ui_at_pointer(|ui| {
         let pointer = ui.ctx().pointer_latest_pos().unwrap_or_default();
         let index = ((pointer.x - rect.left()) / step).floor();
@@ -1836,6 +2066,64 @@ mod tests {
             ["d", "c", "a", "b"]
         );
         assert_eq!(sorted(rows, Column::Rtt, false), ["a", "c", "d", "b"]);
+    }
+
+    #[test]
+    fn rtt_keys_match_the_comparator_with_ties_filters_and_large_ids() {
+        let mut rows: Vec<_> = (0..2000)
+            .map(|i| {
+                let mut r = row(u64::MAX - 6000 + i * 3, "host");
+                r.last_rtt_us = match i % 7 {
+                    0 => None,
+                    1 => Some(0),
+                    2 => Some(u32::MAX - 1),
+                    _ => Some((i % 13) as u32),
+                };
+                r
+            })
+            .collect();
+        let mut keys = Vec::new();
+        for ascending in [true, false] {
+            let sort = Sort {
+                column: Column::Rtt,
+                ascending,
+            };
+            for step in [1, 3] {
+                let mut order: Vec<_> = (0..rows.len()).step_by(step).collect();
+                let mut expected = order.clone();
+                expected.sort_by(|&a, &b| {
+                    compare(&rows[a], &rows[b], sort).then(rows[a].id.cmp(&rows[b].id))
+                });
+                assert!(sort_rtt(&mut order, &rows, ascending, &mut keys));
+                assert_eq!(order, expected);
+            }
+        }
+        // A failed fast path must leave the entire input order intact.
+        rows.swap(3, 5);
+        let mut order = [0, 3, 5, 6];
+        assert!(!sort_rtt(&mut order, &rows, true, &mut keys));
+        assert_eq!(order, [0, 3, 5, 6]);
+    }
+
+    #[test]
+    fn rtt_fallback_keeps_the_maximum_value_distinct_from_missing() {
+        let mut rows = vec![row(2, "b"), row(1, "a"), row(3, "c"), row(4, "d")];
+        rows[0].last_rtt_us = Some(0);
+        rows[1].last_rtt_us = Some(0);
+        rows[2].last_rtt_us = Some(u32::MAX);
+        for ordered in [false, true] {
+            if ordered {
+                rows.swap(0, 1);
+            }
+            assert_eq!(
+                sorted(rows.clone(), Column::Rtt, true),
+                ["a", "b", "c", "d"]
+            );
+            assert_eq!(
+                sorted(rows.clone(), Column::Rtt, false),
+                ["c", "a", "b", "d"]
+            );
+        }
     }
 
     #[test]
@@ -2106,6 +2394,134 @@ mod tests {
     }
 
     #[test]
+    fn adjacent_numbers_reuse_only_matching_text_and_style() {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut last = None;
+            let mut draw = |value, color, muted| {
+                value_label(
+                    ui,
+                    ui.max_rect(),
+                    Column::Sent,
+                    value,
+                    color,
+                    muted,
+                    &mut last,
+                );
+                last.as_ref().unwrap().galley.clone()
+            };
+            let first = draw("0", None, false);
+            assert!(Arc::ptr_eq(&first, &draw("0", None, false)));
+            let muted = draw("0", None, true);
+            assert_ne!(
+                first.job.sections[0].format.color,
+                muted.job.sections[0].format.color
+            );
+            let alert = draw("0", Some(egui::Color32::RED), true);
+            assert_eq!(alert.job.sections[0].format.color, egui::Color32::RED);
+            assert_eq!(draw("1", Some(egui::Color32::RED), true).text(), "1");
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn adjacent_cells_do_not_carry_selection_colors_to_the_next_row() {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let selected = Some(ui.visuals().selection.stroke.color);
+            for column in [Column::Sent, Column::Ip, Column::Label] {
+                let mut last = None;
+                for color in [selected, None, selected] {
+                    ui.visuals_mut().override_text_color = color;
+                    value_label(ui, ui.max_rect(), column, "42", None, false, &mut last);
+                    let galley = &last.as_ref().unwrap().galley;
+                    assert_eq!(
+                        galley.job.sections[0].format.color,
+                        color.unwrap_or(egui::Color32::PLACEHOLDER)
+                    );
+                }
+            }
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn repeated_long_labels_keep_the_full_text_for_the_tooltip() {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.set_width(MIN_WIDTH);
+            let mut last = None;
+            let value = "a long name for a narrow column";
+            for _ in 0..2 {
+                value_label(
+                    ui,
+                    ui.max_rect(),
+                    Column::Label,
+                    value,
+                    None,
+                    false,
+                    &mut last,
+                );
+                let galley = &last.as_ref().unwrap().galley;
+                assert!(galley.elided);
+                assert_eq!(galley.text(), value);
+                assert_eq!(galley.rows.len(), 1);
+            }
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn numeric_labels_keep_their_painted_position_in_narrow_and_wide_cells() {
+        let ctx = egui::Context::default();
+        for width in [MIN_WIDTH, 96.0] {
+            for value in ["0", "12.34", "1000000000"] {
+                let paint = |nested: bool| {
+                    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                        let rect =
+                            Rect::from_min_size(Pos2::new(30.0, 40.0), Vec2::new(width, 24.0));
+                        let mut cell = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(rect)
+                                .layout(Layout::left_to_right(Align::Center)),
+                        );
+                        let color = egui::Color32::RED;
+                        if nested {
+                            cell.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(
+                                    egui::RichText::new(value).monospace().color(color).strong(),
+                                );
+                            });
+                        } else {
+                            value_label(
+                                &mut cell,
+                                rect,
+                                Column::Sent,
+                                value,
+                                Some(color),
+                                false,
+                                &mut None,
+                            );
+                        }
+                    });
+                    output.textures_delta.clear();
+                    output
+                        .shapes
+                        .iter()
+                        .find_map(|s| match &s.shape {
+                            egui::Shape::Text(t) if t.galley.text() == value => {
+                                Some(t.visual_bounding_rect())
+                            }
+                            _ => None,
+                        })
+                        .expect("numeric label")
+                };
+                assert_eq!(paint(false), paint(true), "{value} at width {width}");
+            }
+        }
+    }
+
+    #[test]
     fn table_draws_2000_rows_without_a_window() {
         let rows: Vec<_> = (0..2000u64)
             .map(|i| {
@@ -2135,6 +2551,121 @@ mod tests {
         }
         assert_eq!(table.view.order.len(), 2000);
         assert_eq!(snap.rows[table.view.order[0]].last_rtt_us, Some(0));
+    }
+
+    #[test]
+    fn fit_matches_measuring_every_address_and_numbered_target() {
+        let ipv4: Vec<_> = (1..=2000)
+            .map(|i| row(i, &format!("127.0.{}.{}", i / 256, i % 256)))
+            .chain((100..=255).map(|i| row(i + 2000, &format!("{i}.{i}.{i}.{i}"))))
+            .collect();
+        let ipv6: Vec<_> = (1..=2000)
+            .map(|i| row(i, &format!("2001:db8:0:cafe:abcd:9876:a:{i:x}")))
+            .collect();
+        let names: Vec<_> = (1..=2000)
+            .map(|i| row(i, &format!("sw-{i:04}.example.test")))
+            .collect();
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx, pingtool_core::model::ThemeMode::Light);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for col in [Column::Target, Column::TargetIp, Column::Ip] {
+                let font = if col == Column::Ip {
+                    egui::TextStyle::Monospace
+                } else {
+                    egui::TextStyle::Body
+                }
+                .resolve(ui.style());
+                for hosts in [&ipv4[..2000], &ipv4[..], &ipv6[..], &names[..]] {
+                    let expected = hosts
+                        .iter()
+                        .filter(|r| col != Column::Ip || r.addr.is_some())
+                        .map(|r| {
+                            let text = text_width(ui, r.target.as_ref(), font.clone());
+                            (text.min(col.max_fit()) + CELL_PAD).ceil()
+                        })
+                        .fold(fit_widths(ui, col, &[]).0, f32::max);
+                    let (start, min) = fit_widths(ui, col, hosts);
+                    assert_eq!(start, expected, "{col:?}");
+                    assert_eq!(min, fit_widths(ui, col, &[]).1);
+                }
+            }
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn monitoring_keeps_the_headers_fixed_and_the_state_labels_visible() {
+        use pingtool_core::model::ThemeMode;
+
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let ctx = egui::Context::default();
+            crate::theme::apply(&ctx, mode);
+            let mut table = Table::new(&[]);
+            table.sort_by(Column::Rtt);
+            let mut snap = snapshot(1, (0..2000).map(|i| row(i, &format!("host-{i}"))).collect());
+            let mut baseline = None;
+            for frame in 0..8 {
+                snap.seq += 1;
+                // Change the sort order and the values, but keep the same hosts.
+                let count = snap.rows.len();
+                for (i, r) in snap.rows.iter_mut().enumerate() {
+                    let rank = (i + frame * 97) % count;
+                    r.state = State::ALL[rank % State::COUNT];
+                    r.sent = 10u64.pow(frame as u32);
+                    r.last_rtt_us = Some((rank * (frame + 1) * 1000) as u32);
+                }
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(input, |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let result = table.show(
+                            ui,
+                            &snap,
+                            &StateSettings::default(),
+                            false,
+                            &HashSet::new(),
+                        );
+                        assert!(!result.widths_changed);
+                    });
+                });
+                output.textures_delta.clear();
+                assert_eq!(table.view.order.len(), 2000);
+                assert_eq!(snap.rows[table.view.order[0]].last_rtt_us, Some(0));
+                if frame < 2 {
+                    continue; // Let egui finish its initial layout.
+                }
+                // Check the actual painted positions, not just the cached widths.
+                let mut headers = Vec::new();
+                let mut labels = HashSet::new();
+                for shape in &output.shapes {
+                    let egui::Shape::Text(text) = &shape.shape else {
+                        continue;
+                    };
+                    let label = text.galley.text();
+                    if table.columns.iter().any(|c| c.header() == label) {
+                        headers.push((label.to_owned(), text.pos.x));
+                    }
+                    // The first seven rows contain every state. The last row
+                    // can be partly outside the viewport.
+                    if semantics::REGISTRY.iter().any(|look| look.label == label)
+                        && labels.insert(label)
+                    {
+                        assert!(!text.galley.elided, "{label}");
+                        assert!(
+                            shape.clip_rect.contains_rect(text.visual_bounding_rect()),
+                            "{label} {:?} not in {:?}",
+                            text.visual_bounding_rect(),
+                            shape.clip_rect
+                        );
+                    }
+                }
+                assert_eq!(headers.len(), table.columns.len());
+                assert_eq!(labels.len(), State::COUNT);
+                assert_eq!(&headers, baseline.get_or_insert_with(|| headers.clone()));
+            }
+        }
     }
 
     /// Draws `frames` frames of `snap` and returns the outputs.
@@ -2281,6 +2812,32 @@ mod tests {
     }
 
     #[test]
+    fn highlights_follow_ids_across_reorders_and_replacements() {
+        let mut table = Table::new(&[]);
+        let mut a = row(1, "a");
+        let mut b = row(2, "b");
+        b.state = State::Down;
+        let mut c = row(3, "c");
+        c.state = State::Down;
+        table.track_changes(&snapshot(1, vec![a.clone(), b.clone()]), false);
+        table.track_changes(&snapshot(2, vec![b.clone(), a.clone()]), false);
+        assert!(table.changed_at.is_empty());
+        a.state = State::Down;
+        table.track_changes(&snapshot(3, vec![a.clone(), c.clone()]), false);
+        assert_eq!(table.changed_at.len(), 1);
+        let changed = table.changed_at[&a.id];
+        table.track_changes(&snapshot(4, vec![a.clone(), c.clone()]), false);
+        assert_eq!(table.changed_at[&a.id], changed);
+        table.changed_at.clear();
+        c.state = State::Up;
+        table.track_changes(&snapshot(5, vec![c.clone()]), true);
+        assert!(table.changed_at.is_empty());
+        table.track_changes(&snapshot(5, vec![c.clone()]), false);
+        assert_eq!(table.changed_at.len(), 1);
+        assert!(table.changed_at.contains_key(&c.id));
+    }
+
+    #[test]
     fn only_the_values_that_caused_the_state_are_emphasized() {
         let thresholds = StateSettings {
             loss_warn_pct: 5.0,
@@ -2308,6 +2865,42 @@ mod tests {
     }
 
     #[test]
+    fn sparkline_keeps_history_right_aligned_and_marks_loss_and_clipping() {
+        let ctx = egui::Context::default();
+        let mut r = row(1, "test");
+        r.spark_len = 3;
+        r.spark[SPARK_LEN - 3..].copy_from_slice(&[Some(0), None, Some(250)]);
+        for dark in [false, true] {
+            ctx.set_visuals(crate::theme::visuals(dark));
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                ui.set_max_size(Vec2::new(124.0, 26.0));
+                sparkline(ui, ui.max_rect(), &r, 100);
+            });
+            output.textures_delta.clear();
+            let reply = crate::theme::palette(dark).spark;
+            let loss = semantics::color(State::Down, dark);
+            let bars: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Rect(r) if r.fill == reply || r.fill == loss => {
+                        Some((r.rect.left(), r.rect.height(), r.fill))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                bars,
+                [
+                    (110.0, 2.0, reply),
+                    (114.0, 20.0, loss),
+                    (118.0, 20.0, reply)
+                ]
+            );
+        }
+    }
+
+    #[test]
     fn spark_scale_steps_with_1_2_5() {
         assert_eq!(spark_scale(0), 100);
         assert_eq!(spark_scale(100), 100);
@@ -2321,25 +2914,129 @@ mod tests {
         assert_eq!(spark_scale(1_100), spark_scale(1_900));
     }
 
+    fn table_frame(
+        ctx: &egui::Context,
+        table: &mut Table,
+        snap: &Snapshot,
+        events: Vec<egui::Event>,
+    ) -> Vec<(String, Pos2)> {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 480.0))),
+            events,
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                table.show(ui, snap, &StateSettings::default(), false, &HashSet::new());
+            });
+        });
+        output.textures_delta.clear();
+        output
+            .shapes
+            .into_iter()
+            .filter_map(|s| {
+                let egui::Shape::Text(text) = s.shape else {
+                    return None;
+                };
+                let pos = text.visual_bounding_rect().center();
+                s.clip_rect
+                    .contains(pos)
+                    .then(|| (text.galley.text().to_owned(), pos))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn keyboard_scroll_reaches_both_ends_and_recovers_after_filtering() {
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.scroll_animation = egui::style::ScrollAnimation::none());
+        let snap = snapshot(
+            1,
+            (1..=2000)
+                .map(|id| row(id, &format!("host-{id}")))
+                .collect(),
+        );
+        let mut table = Table::new(&[]);
+        let frame = |table: &mut Table, events| {
+            table_frame(&ctx, table, &snap, events)
+                .into_iter()
+                .map(|(text, _)| text)
+                .filter(|text| text.starts_with("host-"))
+                .collect::<Vec<_>>()
+        };
+        frame(&mut table, vec![]);
+        for (key, id) in [
+            (egui::Key::End, 2000),
+            (egui::Key::Home, 1),
+            (egui::Key::End, 2000),
+        ] {
+            let event = |pressed| egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            };
+            frame(&mut table, vec![event(true)]);
+            frame(&mut table, vec![event(false)]);
+            let shown = frame(&mut table, vec![]);
+            assert_eq!(table.selection.ids, ids(&[id]));
+            assert!(shown.contains(&format!("host-{id}")), "{shown:?}");
+            assert!(shown.len() < 40);
+        }
+        table.filter.text = "missing".into();
+        assert!(frame(&mut table, vec![]).is_empty());
+        table.filter.text = "host-1234".into();
+        frame(&mut table, vec![]);
+        assert_eq!(frame(&mut table, vec![]), ["host-1234"]);
+    }
+
+    #[test]
+    fn late_columns_handle_row_clicks_and_range_selection() {
+        let ctx = egui::Context::default();
+        let snap = snapshot(
+            1,
+            (1..=5).map(|id| row(id, &format!("host-{id}"))).collect(),
+        );
+        let mut table = Table::new(&[]);
+        let labels = table_frame(&ctx, &mut table, &snap, vec![]);
+        let center = |label: &str| labels.iter().find(|(text, _)| text == label).unwrap().1;
+        let mut click = |host, column: Column, modifiers| {
+            let pos = Pos2::new(center(column.header()).x, center(host).y);
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers,
+            };
+            for event in [egui::Event::PointerMoved(pos), button(true), button(false)] {
+                table_frame(
+                    &ctx,
+                    &mut table,
+                    &snap,
+                    vec![egui::Event::ModifiersChanged(modifiers), event],
+                );
+            }
+            table.selection.ids.clone()
+        };
+        assert_eq!(click("host-1", Column::Reason, Modifiers::NONE), ids(&[1]));
+        assert_eq!(
+            click("host-3", Column::Spark, Modifiers::COMMAND),
+            ids(&[1, 3])
+        );
+        assert_eq!(
+            click("host-5", Column::Sent, Modifiers::SHIFT),
+            ids(&[3, 4, 5])
+        );
+    }
+
     #[test]
     fn a_right_click_opens_the_menu_at_once_and_keeps_the_selection() {
         let rows: Vec<_> = (1..=5u64).map(|i| row(i, &format!("10.0.0.{i}"))).collect();
         let snap = snapshot(1, rows);
         let mut table = Table::new(&[]);
         let ctx = egui::Context::default();
-        let mut frame = |events: Vec<egui::Event>| {
-            let input = egui::RawInput {
-                events,
-                ..Default::default()
-            };
-            let mut output = ctx.run_ui(input, |ui| {
-                egui::CentralPanel::default().show(ui, |ui| {
-                    table.show(ui, &snap, &StateSettings::default(), false, &HashSet::new());
-                });
-            });
-            output.textures_delta.clear();
-            format!("{:?}", output.shapes)
-        };
+        let mut frame = |events| table_frame(&ctx, &mut table, &snap, events);
         frame(vec![]);
         let pos = egui::pos2(60.0, 75.0);
         let button = |pressed| egui::Event::PointerButton {
@@ -2351,8 +3048,11 @@ mod tests {
         frame(vec![egui::Event::PointerMoved(pos)]);
         frame(vec![button(true)]);
         frame(vec![button(false)]);
-        let shapes = frame(vec![]);
-        assert!(shapes.contains("Reset counters"), "the menu is open");
+        let labels = frame(vec![]);
+        assert!(
+            labels.iter().any(|(s, _)| s == "Reset counters"),
+            "the menu is open"
+        );
         assert!(table.selection.ids.is_empty(), "the selection stays");
     }
 

@@ -5,6 +5,25 @@ The version numbers follow [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased]
 
+### Added
+
+- Native macOS GUI and CLI for Apple silicon and Intel. Both use unprivileged ICMP datagram sockets for IPv4 and IPv6. The universal ZIP includes the Metal app with its Dock icon, the CLI and documentation. Both executables are signed ad hoc. A SHA-256 file accompanies the download.
+
+### Changed
+
+- Large CSV host lists load faster in the GUI and CLI. The GUI fits numbered hostnames and IPv6 addresses with fewer text measurements and reuses matching cell layouts within a frame.
+- The table sorts RTT values using compact keys, tracks state changes in snapshot order and submits each sparkline's bars together.
+- Visible rows share one layout for their text cells. Each cell still clips its contents to the width of its column.
+- Each engine update requests a single redraw. The GUI draws each glyph at one horizontal pixel position per size and skips font hinting to speed up the first frame. Text may look slightly softer on low-resolution screens.
+
+### Fixed
+
+- `pingtool.exe` and `pingtool-cli.exe` include the application icon for File Explorer and pinned taskbar shortcuts on Windows.
+- The GUI starts the event log before adding the initial hosts. Previously, a fast first reply could appear in the window but be missing from the CSV file.
+- The first published snapshot includes the initial hosts. An empty snapshot could previously delay the populated table by one update interval.
+- The GUI exit log counts the final draw and any extra layout passes, matching the frame numbers in the timing log.
+- The UNRESOLVED symbol uses a drawn question mark so it stays distinct in grayscale when font rendering changes.
+
 ## [0.2.3] - 2026-12-04
 
 ### Fixed

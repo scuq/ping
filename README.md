@@ -3,7 +3,7 @@
 pingtool pings up to 2000 hosts at a 1 s interval and shows the state of each host.
 It has a GUI (`pingtool`) and a command without a GUI (`pingtool-cli`).
 The two programs use the same engine.
-pingtool runs on Linux (x86_64 and aarch64) and Windows (x86_64).
+pingtool targets Linux (x86_64 and aarch64), Windows (x86_64) and macOS (Apple silicon and Intel).
 
 ![pingtool in the dark theme: two DOWN hosts at the top with a red background, one UNRESOLVED host, 19 UP hosts, and one PAUSED host](docs/screenshots/main.png)
 
@@ -30,6 +30,40 @@ For a quick check, run this from PowerShell in the extracted directory:
 ```
 
 Both addresses should report a transition to `UP`.
+
+### macOS
+
+The universal ZIP contains `pingtool.app` and `pingtool-cli`. Both run natively
+on Apple silicon and Intel using ICMP datagram sockets without `sudo`.
+The deployment target is macOS 13. Both architectures were tested on macOS 26.
+
+The app and CLI are signed ad hoc, without a Developer ID or Apple notarization.
+Gatekeeper may block the first launch of either program. A checksum verifies
+file integrity but does not identify the publisher. Only proceed if you trust
+the source and your organization's policy permits it. See
+[Apple's instructions for opening downloaded apps](https://support.apple.com/102445).
+
+Download `pingtool-VERSION-macos-universal.zip` and its `.sha256` file from the
+same release. In Terminal, go to the download directory and replace `VERSION`
+with the version in the filename. Extract the ZIP only if verification succeeds.
+
+    shasum -a 256 -c pingtool-VERSION-macos-universal.zip.sha256 &&
+        ditto -x -k pingtool-VERSION-macos-universal.zip .
+
+In Finder, move `pingtool.app` from the extracted folder to `~/Applications`
+(create the folder if needed) and open it there. Launching from a temporary
+directory can prevent macOS from identifying the app for local network access,
+even if the CLI works. If macOS asks for access, allow it to monitor devices
+on your LAN.
+
+To test the CLI, run these commands from the download directory.
+
+    cd pingtool-VERSION-macos-universal
+    printf '127.0.0.1,ipv4\n::1,ipv6\n' > loopback.csv
+    ./pingtool-cli run --hosts loopback.csv --format jsonl --duration 3
+
+Both addresses should report `UP`. If loopback works but your LAN hosts do
+not, check **System Settings > Privacy & Security > Local Network**.
 
 ### Linux
 
@@ -109,7 +143,7 @@ To work with hosts:
 - Click a row to select it. Ctrl-click adds a row. Shift-click selects a range.
 - Right-click a row for Pause, Resume, Reset counters, Edit settings, Copy target, Copy IP, and Remove. The menu opens at once and does not change the selection. On a selected row it acts on all selected hosts. On another row it acts on that host only. The first line of the menu names the hosts.
 - **Remove DOWN hosts (n)** in the top bar and in the Hosts menu removes every `DOWN` host, also hosts that are not selected. Undo is available for 10 s.
-- Click a column header to sort. Click it again to change the direction.
+- Click a column header to sort. Click it again to change the direction. When sorting by RTT, hosts without a measurement stay at the end in both directions. Equal values keep host ID order.
 - A `DOWN` row has a red background, and its loss is red. A `DEGRADED` row shows the value at or above its threshold in amber. A row that changes its state is highlighted for 2 s.
 - Right-click a column header, or select **View > Columns**, to show, hide, or move columns.
 
@@ -152,12 +186,15 @@ pingtool shows a missing value as `-`, never as 0.
 ### pingtool-cli
 
 `pingtool-cli run` pings the hosts of a host list until interrupted with Ctrl+C or stopped by `--duration`.
-On Linux it also stops on SIGTERM.
+On Linux and macOS it also stops on SIGTERM.
 With `--format table`, it prints a summary line and one line for each host at each second.
 With `--format jsonl`, it prints one JSON object for each state change.
 
 `pingtool-cli bench` pings `N` addresses in `127.0.0.0/8`, from `127.0.0.1` up.
+On macOS it uses `N` independent entries for `127.0.0.1` because the other addresses may not be assigned.
 It prints how exact the send times were, the replies for each second, the CPU time, and the peak memory.
+The send time percentiles and maximum are bounds from a histogram with 0.1 ms steps.
+The last bucket covers all deviations of 6.3 ms or more, shown as `>= 6.3 ms`.
 
 `pingtool-cli` prints the table, the JSON lines, and the bench results to stdout.
 It prints the socket type, the lines of the host list with an error, and the errors to stderr.
@@ -260,6 +297,8 @@ If a lookup fails for a host that has an address, the host keeps the address.
 | `hosts.csv` | `$XDG_DATA_HOME/pingtool/` (default `~/.local/share/pingtool/`) | `%APPDATA%\pingtool\data\` | The host list of the GUI |
 | `events-YYYY-MM-DD.csv` | `$XDG_DATA_HOME/pingtool/` | `%APPDATA%\pingtool\data\` | The state changes of one local day |
 
+On macOS the GUI stores all three files in `~/Library/Application Support/pingtool/`.
+
 The GUI writes `hosts.csv` 2 s after the last change of the host list, and at the exit.
 It writes a temporary file first and then renames it, so the old file stays complete until the new file is complete.
 
@@ -268,6 +307,8 @@ If you then apply new settings, the GUI first copies the old file to `settings.t
 If lines of `hosts.csv` are not valid, the GUI shows the errors and copies the file to `hosts.csv.bak` before the next write.
 
 An events file has the header `time,id,target,from,to,reason` and one line for each state change.
+With `log.csv` enabled, the GUI starts logging before it adds the initial hosts.
+This includes the first transition to `UP` even when a host replies immediately.
 The time is in local time with the UTC offset, for example `2026-11-26T14:03:11.204+01:00`.
 A new file starts at local midnight.
 
@@ -333,7 +374,7 @@ Start the GUI with a host list for this session only:
 
     $ pingtool --hosts hosts.csv
 
-Measure the engine with 2000 addresses for 20 s:
+Measure the engine with 2000 loopback entries for 20 s:
 
     $ pingtool-cli bench --count 2000 --duration 20
 
@@ -342,7 +383,8 @@ Measure the engine with 2000 addresses for 20 s:
 - pingtool does not support IPv6 link-local addresses (`fe80::/10`), because they need an interface. It reports them as an error.
 - Linux sends about 1 ICMP error for each second to one host. With many unreachable hosts behind one router, some probes get no error. These probes show "no reply" instead of the ICMP text. The state is `DOWN` in both cases.
 - After a "Frag needed and DF set" error, Linux knows the smaller path MTU. The next probes with DF then fail locally with "Frag needed and DF set (local)".
-- On Linux, RTT comes from the kernel receive timestamp. A step of the system clock can affect RTT. pingtool drops an RTT below 0 or above 60 s.
+- macOS limits ICMPv6 traffic. At high rates, even `::1` can lose replies because requests and replies both count toward the limit.
+- On Linux and macOS, pingtool uses the kernel receive timestamp for RTT when available. A step of the system clock can affect RTT. pingtool drops an RTT below 0 or above 60 s.
 - On Windows, the ICMP Helper API reports RTT in whole milliseconds. An RTT reported as zero appears as `<1` in the host table. IPv6 reply hop limit is unavailable, and ICMP error details depend on the status returned by Windows.
 
 ## Build
@@ -353,19 +395,54 @@ Install Rust 1.95 or later, then:
 
 The binaries are in `target/release/` (`pingtool` and `pingtool-cli`, with `.exe` extensions on Windows).
 On Windows, use the x64 MSVC Rust toolchain and the MSVC build tools.
+On macOS, install the Xcode Command Line Tools. The GUI uses Metal by default.
+See [building and testing the universal ZIP](docs/macos.md).
 
 To test:
 
     cargo test --workspace
 
+To check the Linux release GUI with 2,000 loopback hosts, install Python 3, Xvfb,
+xauth, Mesa and the X11 libraries (including `libxkbcommon-x11-0` on Debian
+and Ubuntu). Run the following commands as a regular user with
+[ping socket access](#permission-on-linux).
+
+    cargo build --release --locked -p pingtool-gui
+    python3 tests/gui/monitor.py target/release/pingtool target/gui-check
+
+The test uses temporary settings and sorts the table by RTT. It runs each theme
+for 20 seconds, checks that the event log shows all 2,000 hosts as `UP` and checks
+the seven summary symbols in grayscale. Each UI frame must take less than 8 ms,
+including the first table layout. The measurement excludes GPU work.
+The output directory contains `light.ppm`, `dark.ppm` and a timing log for each theme.
+During timed GUI runs (`--quit-after`), the log reports every draw that takes
+at least 8 ms, or the slowest draw if all pass. `frame` counts calls to
+`App::draw` from 1. The exit log uses the same counter for `frames`,
+including the final draw and any extra layout passes.
+`wall_ms` is elapsed time and `thread_cpu_ms` is the CPU
+time of the GUI thread alone, or `unavailable` if the clock cannot be read.
+The clocks can differ in resolution. A large gap can indicate waiting or
+preemption. Only elapsed time determines whether the test passes.
+
 On Linux, build the debug CLI and run the network namespace tests:
 
-    cargo build -p pingtool-cli
-    tests/netns/run-all.sh target/debug/pingtool-cli
+    cargo build --locked -p pingtool-cli
+    PINGTOOL_NETNS_STRICT=1 tests/netns/run-all.sh target/debug/pingtool-cli
 
 The tests in `tests/netns/` need no root.
 They need user namespaces (`unshare -rn`).
+Strict mode fails the run if any test is skipped, as in CI.
 The loss test also needs `tc` and the kernel module `sch_netem`.
+
+To test a Linux release, put the archive and its `.sha256` file in the same directory.
+Run this command on a Linux host with Docker, using the file name of your package:
+
+    sh tests/linux/run.sh dist/pingtool-VERSION-linux-x86_64.tar.gz
+
+CI runs the same test for x86_64 and aarch64. It installs the package as an ordinary
+user on Debian 12, Ubuntu 22.04 and Fedora 45. It checks the desktop entry and icons,
+then verifies that the installed CLI and GUI both report `127.0.0.1` and `::1` as UP.
+The GUI runs under Xvfb with Mesa software rendering. No host display is needed.
 
 To make the screenshots in `docs/screenshots/` again:
 

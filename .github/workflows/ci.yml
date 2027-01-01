@@ -12,12 +12,15 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  macos:
+    uses: ./.github/workflows/macos.yml
+
   check:
     name: fmt, clippy, tests
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -35,8 +38,12 @@ jobs:
             exit 1
           fi
 
+  zig:
+    uses: ./.github/workflows/zig.yml
+
   build:
     name: build ${{ matrix.package }} ${{ matrix.target }}
+    needs: zig
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
@@ -50,19 +57,18 @@ jobs:
           - { package: pingtool-cli, binary: pingtool-cli, target: x86_64-unknown-linux-musl, glibc: "" }
           - { package: pingtool-cli, binary: pingtool-cli, target: aarch64-unknown-linux-musl, glibc: "" }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
-      # A download of zig can stop without an error. The time limit makes the step fail.
-      - uses: mlugg/setup-zig@v2
-        timeout-minutes: 5
-        # A fixed version needs no fetch of the version index, which failed in some runs.
+      - uses: actions/download-artifact@v8
         with:
-          version: 0.17.1
+          name: zig-linux-x64
+          path: ${{ runner.temp }}
+      - run: bash scripts/zig.sh install
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-zigbuild
@@ -71,6 +77,18 @@ jobs:
           cargo zigbuild --release --locked
           -p ${{ matrix.package }}
           --target ${{ matrix.target }}${{ matrix.glibc }}
+      - name: Check both themes and 2000 hosts under Xvfb
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends xvfb xauth libxkbcommon-x11-0 \
+            libegl1 libegl-mesa0 libgl1 libglx-mesa0 libgl1-mesa-dri libxcursor1 libxi6 libxrandr2
+          # Enable datagram ping sockets for the runner group for this step only.
+          previous=$(sysctl -n net.ipv4.ping_group_range)
+          trap 'sudo sysctl -qw net.ipv4.ping_group_range="$previous"' EXIT
+          group=$(id -g)
+          sudo sysctl -w net.ipv4.ping_group_range="$group $group"
+          python3 tests/gui/monitor.py target/${{ matrix.target }}/release/pingtool target/gui-check
       - name: Check linked libraries
         run: |
           binary=target/${{ matrix.target }}/release/${{ matrix.binary }}
@@ -81,18 +99,41 @@ jobs:
           else
             scripts/check-ldd.sh "$binary"
           fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.binary }}-${{ matrix.target }}
           path: target/${{ matrix.target }}/release/${{ matrix.binary }}
           if-no-files-found: error
+
+  linux-package:
+    name: Install Linux package on ${{ matrix.arch }}
+    needs: build
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-24.04 }
+          - { arch: aarch64, runner: ubuntu-24.04-arm }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: pingtool*-${{ matrix.arch }}-unknown-linux-*
+          merge-multiple: true
+          path: binaries
+      - name: Package the GUI and CLI from the build jobs
+        run: scripts/package.sh ci ${{ matrix.arch }} binaries/pingtool binaries/pingtool-cli dist
+      - name: Install and test on Debian, Ubuntu and Fedora
+        run: sh tests/linux/run.sh dist/pingtool-ci-linux-${{ matrix.arch }}.tar.gz
 
   windows:
     name: Windows x64 build and tests
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
@@ -107,7 +148,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       # Ubuntu 24.04 blocks user namespaces of unprivileged users with AppArmor.

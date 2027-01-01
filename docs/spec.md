@@ -12,8 +12,8 @@ The name `pingtool` is a placeholder. Change it in the first commit if necessary
 
 - Monitor 2000 hosts at a 1 s interval on one machine, with a responsive GUI.
 - Show the state of each host with a text, a shape, and a color.
-- Measure the round-trip time (RTT) with sub-millisecond resolution on Linux.
-- Run on Linux (x86_64 and aarch64) and Windows (x86_64) with the same GUI and engine code.
+- Measure the round-trip time (RTT) with sub-millisecond resolution on Linux and macOS.
+- Run on Linux (x86_64 and aarch64), Windows (x86_64) and macOS (Apple silicon and Intel) with the same GUI and engine code.
 - Ship one binary per platform with no runtime to install.
 
 ### 1.2 In scope
@@ -29,7 +29,6 @@ The name `pingtool` is a placeholder. Change it in the first commit if necessary
 - SNMP, traceroute, port scans, and launchers for telnet, RDP, FTP, or a browser.
 - Alert delivery (mail, webhooks, sound).
 - Multi-user or client-server operation.
-- macOS. The design does not block it, but nobody tests it.
 
 ## 2. Architecture
 
@@ -77,6 +76,8 @@ pingtool/
       src/packet.rs           build and parse ICMP and ICMPv6 echo
       src/backend/mod.rs      trait Backend, BackendEvent
       src/backend/linux.rs    datagram and raw sockets, ppoll, recvmsg
+      src/backend/macos.rs    Darwin ICMP sockets and poll
+      src/backend/unix.rs     shared Linux and Darwin packet I/O
       src/backend/windows.rs  IcmpSendEcho2Ex (milestone M5)
       src/scheduler.rs        min-heap, epochs
       src/stats.rs            counters, ring buffer, jitter, loss window
@@ -113,11 +114,11 @@ Use the newest release of each crate when you create the repository.
 |---|---|---|
 | `eframe`, `egui`, `egui_extras`, `egui_plot` | gui | Window, widgets, virtual table, RTT plot |
 | `socket2` | core | Socket creation and socket options |
-| `libc` | core (Linux) | `ppoll`, `recvmsg`, control messages, `clock_gettime` |
+| `libc` | core (Linux and macOS) | `poll`, `ppoll`, `recvmsg`, control messages, `clock_gettime` |
 | `windows-sys` | core (Windows) | `IcmpCreateFile`, `IcmpSendEcho2Ex`, `SleepEx` |
 | `crossbeam-channel` | core | Command queue and resolver queues |
 | `arc-swap` | core | Snapshot hand-over without a lock |
-| `dns-lookup` | core | `getaddrinfo` and `getnameinfo` on Linux and Windows |
+| `dns-lookup` | core | `getaddrinfo` and `getnameinfo` on Linux, macOS and Windows |
 | `ipnet` | core | CIDR parse and expansion |
 | `serde`, `toml`, `csv` | core | Settings and host lists |
 | `directories` | core | Platform paths for configuration and data |
@@ -247,7 +248,7 @@ The loop is the same on all platforms. Only the backend changes.
 loop {
     deadline = min(scheduler.next_send(), scheduler.next_timeout(),
                    next_publish, now + 10 ms)
-    backend.wait(deadline, &mut events)        // ppoll on Linux, SleepEx on Windows
+    backend.wait(deadline, &mut events)        // ppoll on Linux, poll on macOS, SleepEx on Windows
     for ev in events  { apply reply or ICMP error to the host }
     for t in scheduler.due_timeouts(now) { mark probe lost }
     for h in scheduler.due_sends(now + 1 ms) { backend.send(probe for h) }
@@ -374,6 +375,14 @@ The Windows backend uses the ICMP Helper API with a standard user account.
 - At shutdown, the front end waits for the event log to finish writing. If ICMP requests are still pending, the issuing engine thread retains their buffers and handles for cleanup while the front end closes.
 - Test 2000 outstanding requests early in M5. If the API limits them, send in batches and report the measured limit.
 
+### 4.6.1 macOS backend (milestone M8)
+
+- Open one nonblocking `SOCK_DGRAM` ICMP socket per available address family without elevated rights.
+- Darwin can deliver one packet to multiple sockets. Use one identifier per engine and check it on replies and quoted errors. Keep the existing address, sequence and payload checks in the engine.
+- The engine serializes sends. Change TTL, IPv6 hop limit and IPv4 `IP_DONTFRAG` on the family socket only when a value changes.
+- Read the IPv4 header and TTL from the packet. IPv6 supplies ICMPv6 directly with the hop limit in ancillary data. Use the Darwin `SCM_TIMESTAMP` timeval for receive time when available.
+- Keep the existing timeout and ten-second late-reply window. Track peak active probes and peak retained records separately. Neither counts open OS handles.
+
 ### 4.7 Resolver
 
 - A pool of 16 threads receives jobs from a channel: `Forward(HostId, name, family)` and `Reverse(IpAddr)`.
@@ -423,6 +432,7 @@ An event is a state change or an address change:
 
 - The GUI shows the newest 1000 events.
 - If `log.csv` is true, a writer thread appends each event to `events-YYYY-MM-DD.csv` in the data directory.
+- The GUI queues the event directory before the initial hosts so that the writer receives their first state changes.
 - Timestamps in the file are RFC 3339 with the UTC offset, for example `2026-11-26T14:03:11.204+01:00`.
 
 ## 5. States
@@ -683,6 +693,7 @@ All modal dialogs use one component (`dialog.rs`, ADR-013):
 - Do not request a repaint in a loop. Repaint comes from the engine callback and from user input.
   The one exception: while a state change highlight shows, the table asks for a repaint after 250 ms. This ends 2 s after the last change.
 - Show the frame time in a debug overlay (View, Debug) in debug and release builds.
+- Measure the time in `App::draw`, including the first table layout. Tessellation and GPU rendering are outside this measurement. See section 10.3 for the frame budget.
 
 ## 8. Platform integration
 
@@ -707,7 +718,7 @@ A capability on the file is lost when you copy or update the file.
 
 ### 8.2 Paths
 
-Use `directories::ProjectDirs::from("", "", "pingtool")`.
+Use `directories::ProjectDirs::from("", "", "pingtool")`. On macOS all three files are in `~/Library/Application Support/pingtool/`.
 
 | File | Linux | Windows |
 |---|---|---|
@@ -760,7 +771,7 @@ pingtool-cli bench --count N [--interval MS] [--duration S]
 ```
 
 - `run` prints a table every second, or one JSON object per state change with `--format jsonl`.
-- `bench` pings `N` addresses in `127.0.0.0/8` (start at `127.0.0.1`) and prints send jitter percentiles, replies per second, process CPU time, and peak RSS.
+- `bench` pings `N` addresses in `127.0.0.0/8` (start at `127.0.0.1`) and prints send jitter percentiles, replies per second, process CPU time, and peak RSS. On macOS use `N` entries sharing `127.0.0.1`.
 - Exit status: 0 for a normal stop, 1 for a usage error, 2 if no ICMP socket opens.
 
 ## 9. Build and packaging
@@ -773,6 +784,7 @@ pingtool-cli bench --count N [--interval MS] [--duration S]
 | Linux CLI | `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl` | Fully static |
 | Windows GUI | `x86_64-pc-windows-msvc` | One `.exe`, static CRT, system DLLs only |
 | Windows CLI | `x86_64-pc-windows-msvc` | Same |
+| macOS GUI and CLI | `aarch64-apple-darwin` and `x86_64-apple-darwin` | Universal binaries with system frameworks |
 
 A fully static Linux GUI is not possible.
 A GUI must load the OpenGL driver and the display libraries of the system at run time.
@@ -784,6 +796,13 @@ To run on older distributions, build against glibc 2.28:
 
     cargo install cargo-zigbuild
     cargo zigbuild --release -p pingtool-gui --target x86_64-unknown-linux-gnu.2.28
+
+CI and release builds use the same x86_64 Linux host compiler for both target architectures.
+The reusable `zig.yml` workflow checks the archive cache and fetches Zig once per run on a miss.
+It tries three mirrors with time limits, then ziglang.org. It verifies the signature, signed file
+name and SHA-256 digest before sharing the archive. Each build checks the digest again before
+extraction. To upgrade Zig, update the version and checksum in `scripts/zig.sh` together using
+the [Zig download index](https://ziglang.org/download/index.json).
 
 CI check for the Linux GUI. The build fails if the output shows a library that is not on this list:
 
@@ -814,6 +833,7 @@ strip = true
 
 - Linux: the `glow` renderer of eframe (OpenGL 3 or OpenGL ES 2 through EGL or GLX).
 - Windows: the `wgpu` renderer with DirectX 12. It falls back to WARP (software) on machines without a GPU driver, for example in virtual machines.
+- macOS: `wgpu` with Metal.
 - Select the renderer with cargo features of `pingtool-gui`. The default feature depends on the target OS.
 - Check the current default renderer of eframe when you create the repository, and set the features explicitly.
 
@@ -822,6 +842,7 @@ strip = true
 - Linux: a `.tar.gz` with the binary, a `.desktop` file, the icon as SVG (`packaging/pingtool.svg`) and as 256 px PNG, and the README.
   `scripts/render-icon.py` makes the PNG from the shapes of the SVG. The window icon (`app::icon`) draws the same shapes.
   An AppImage is optional. An AppImage cannot hold `cap_net_raw`, so it needs `ping_group_range`.
+- macOS: [universal ZIP](macos.md) with `pingtool.app` and `pingtool-cli`, both signed ad hoc, plus a separate SHA-256 file.
 - Windows: a `.zip` with the `.exe`. Use `#![windows_subsystem = "windows"]` in release builds of the GUI.
 
 ## 10. Tests
@@ -840,13 +861,19 @@ The engine takes a `Clock` trait and a `Backend` trait, so these tests use fakes
 
 ### 10.2 Integration tests
 
-- Loopback: 2000 hosts `127.0.0.1` to `127.0.7.208`. Linux answers ICMP for all of `127.0.0.0/8`. All hosts must be `UP` within 3 s.
+- Loopback: 2000 hosts `127.0.0.1` to `127.0.7.208`. Linux answers ICMP for all of `127.0.0.0/8`. On macOS use 2000 entries on `127.0.0.1`. All hosts must be `UP` within 3 s.
+- On macOS, test 500 entries on `::1` over a 2.3 s interval to stay below the ICMPv6 rate limit. Require all 500 UP within 3 s without loss.
+- Test the same [universal ZIP](macos.md) on both architectures. Verify the checksum, architectures, signatures, GUI rendering, initial CSV events and CLI loopback results. All 2000 entries on the silent loopback target must reach `DOWN` with reason `no reply` and no send errors.
 - Loss and delay: `tests/netns/` scripts create a user and network namespace with `unshare -rn`, add a veth pair, and set `tc qdisc ... netem loss 10% delay 20ms`.
   Inside the namespace, write `0 2147483647` to `/proc/sys/net/ipv4/ping_group_range`.
   The kernel module `sch_netem` must be loaded.
   Expect a loss window of 10 % plus or minus 3 %, and RTT 20 ms plus or minus 1 ms.
 - Unreachable: an address in an unused subnet behind the veth pair, with a route that the peer rejects with `ip route add prohibit`. Expect `DOWN` with an ICMP reason.
 - Permission: with `ping_group_range` set to `1 0` in the namespace and no capability, `pingtool-cli run` must exit with status 2.
+- Run `tests/netns/run-all.sh` with `PINGTOOL_NETNS_STRICT=1` in CI. The suite checks unreachable destinations with both datagram and raw sockets, missing permissions, and packet loss and delay. A skipped case fails the run.
+- `tests/gui/monitor.py` runs the x86_64 Linux release GUI under Xvfb with software OpenGL.
+  For each theme, it monitors 2000 loopback targets sorted by RTT for 20 s and checks that the event log shows all targets as `UP`.
+  It checks all seven summary symbols in grayscale at 1280 × 800 and 1× scale. The maximum UI frame time must meet section 10.3.
 
 ### 10.3 Performance targets
 
@@ -866,6 +893,10 @@ The Windows x64 release build reached 2,000 loopback hosts in 1.01 s with a 1 s 
 p99 send deviation at most 1.7 ms, and a median of 15.3% of one CPU core across three
 12-second runs as a standard user.
 
+The [macOS measurements](macos.md#native-results) cover Apple silicon and Intel.
+The functional checks passed on both. CPU exceeded the 5% goal and some runs
+exceeded the p99 send deviation target.
+
 ## 11. Milestones
 
 Each milestone ends with its acceptance checks green in CI.
@@ -879,16 +910,18 @@ Each milestone ends with its acceptance checks green in CI.
 | M4 | ICMP errors (error queue and raw), socket groups for TTL and DF, IPv6 complete, `continuous` resolve | netns tests for loss, delay, unreachable, and permission |
 | M5 | Windows backend, Windows build, renderer features | 2000 hosts on Windows 10 or later without administrator rights |
 | M6 | Packages, README, CHANGELOG | Clean install on Debian 12, Ubuntu 22.04, Fedora current, and Windows 11 |
+| M8 | Native macOS GUI, CLI and universal ZIP | [Native tests on Intel and Apple silicon](macos.md), including 2000 replies and 2000 timeouts without elevated rights |
 
 ## 12. Decisions and reasons
 
 | Decision | Reason |
 |---|---|
-| One engine thread, no locks on host state | 2000 probes per second need about 1 % of one core. Locks and tasks add cost and races without a gain. |
+| One engine thread, no locks on host state | One thread owns the host state and schedules probes without locking each host. CPU use varies by backend. |
 | Snapshot pull at 4 Hz, no event per ping | A human cannot read faster updates. The GUI cost stays constant with the host count. |
-| Kernel receive timestamps on Linux | A slow loop or a slow GUI frame does not change the RTT. |
-| One socket per `(family, ttl, df)` | TTL and DF are socket options. Per-host sockets do not scale to 2000 hosts. |
-| Unprivileged datagram ICMP socket first | No root and no capability on most current distributions. |
+| Kernel receive timestamps on Linux and macOS | A slow loop or a slow GUI frame does not change the RTT. |
+| One socket per `(family, ttl, df)` on Linux | TTL and DF are socket options. Per-host sockets do not scale to 2000 hosts. |
+| One datagram socket per family on macOS | Darwin can deliver the same reply to multiple sockets. The engine serializes changes to TTL and DF before sending. |
+| Unprivileged datagram ICMP socket first on Linux | No root and no capability on most current distributions. |
 | ICMP helper API on Windows | Raw sockets on Windows need administrator rights. |
 | `dns-lookup` with a thread pool, not a pure Rust resolver | The system resolver honors `/etc/hosts`, NSS, and the Windows name resolution. No async runtime is necessary. |
 | glibc GUI binary, musl CLI binary | A static musl binary cannot load the OpenGL driver of the system. |

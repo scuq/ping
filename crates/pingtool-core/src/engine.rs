@@ -94,19 +94,30 @@ impl Engine {
         hosts: Vec<HostConfigWithoutId>,
         repaint: Box<dyn Fn() + Send>,
     ) -> Result<Engine, StartError> {
+        Self::start_with_event_dir(settings, hosts, None, repaint)
+    }
+
+    /// Starts with an optional event directory and all hosts in the first published snapshot.
+    /// The engine configures logging before any host can change state.
+    pub fn start_with_event_dir(
+        settings: Settings,
+        hosts: Vec<HostConfigWithoutId>,
+        event_dir: Option<PathBuf>,
+        repaint: Box<dyn Fn() + Send>,
+    ) -> Result<Engine, StartError> {
         #[cfg(target_os = "linux")]
-        {
-            let backend = crate::backend::linux::LinuxBackend::open(rand::random())?;
-            Self::start_with(backend, SystemClock, settings, hosts, repaint)
-        }
+        let backend = crate::backend::linux::LinuxBackend::open(rand::random())?;
         #[cfg(windows)]
+        let backend = crate::backend::windows::WindowsBackend::open()?;
+        #[cfg(target_os = "macos")]
+        let backend = crate::backend::macos::MacBackend::open(rand::random())?;
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         {
-            let backend = crate::backend::windows::WindowsBackend::open()?;
-            Self::start_with(backend, SystemClock, settings, hosts, repaint)
+            Self::launch(backend, SystemClock, settings, hosts, event_dir, repaint)
         }
-        #[cfg(not(any(target_os = "linux", windows)))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         {
-            let _ = (settings, hosts, repaint, SystemClock);
+            let _ = (settings, hosts, event_dir, repaint, SystemClock);
             Err(StartError::Socket(
                 "this operating system has no backend".to_owned(),
             ))
@@ -121,6 +132,17 @@ impl Engine {
         hosts: Vec<HostConfigWithoutId>,
         repaint: Box<dyn Fn() + Send>,
     ) -> Result<Engine, StartError> {
+        Self::launch(backend, clock, settings, hosts, None, repaint)
+    }
+
+    fn launch<B: Backend, C: Clock>(
+        backend: B,
+        clock: C,
+        settings: Settings,
+        hosts: Vec<HostConfigWithoutId>,
+        event_dir: Option<PathBuf>,
+        repaint: Box<dyn Fn() + Send>,
+    ) -> Result<Engine, StartError> {
         let resolver = Resolver::new(
             Duration::from_secs(settings.resolve.refresh_s.into()),
             Duration::from_secs(settings.resolve.retry_s.into()),
@@ -131,7 +153,15 @@ impl Engine {
         let info = backend.info();
         let mut core = Core::new(backend, clock, resolver, settings, receiver, repaint);
         let shared = core.shared.clone();
-        core.add_hosts(hosts);
+        if event_dir.is_some() {
+            // Queue both commands before the worker can publish an empty snapshot.
+            // Directory setup and loading the hosts stay off the GUI thread.
+            // We still own the receiver in `core`.
+            let _ = commands.send(Command::SetEventDir(event_dir));
+            let _ = commands.send(Command::Add(hosts));
+        } else {
+            core.add_hosts(hosts);
+        }
         let thread = thread::Builder::new()
             .name("engine".to_owned())
             .spawn(move || {
@@ -648,6 +678,9 @@ impl<B: Backend, C: Clock> Core<B, C> {
                 let Some(probe) = self.probes.remove(&key) else {
                     return;
                 };
+                if !probe.timed_out {
+                    self.diag.active -= 1;
+                }
                 // The host is gone, or it has a new epoch after a pause, an edit, or a reset.
                 let Some(host) = self.hosts.get_mut(&probe.host) else {
                     return;
@@ -693,6 +726,7 @@ impl<B: Backend, C: Clock> Core<B, C> {
                 probe.timed_out = true;
                 probe.deadline = now + LATE_GRACE;
                 let (id, epoch, deadline) = (probe.host, probe.epoch, probe.deadline);
+                self.retain_for_late_reply();
                 self.scheduler.add_timeout(deadline, dst, seq);
                 if self.hosts.get(&id).is_none_or(|host| host.epoch != epoch) {
                     return;
@@ -704,6 +738,12 @@ impl<B: Backend, C: Clock> Core<B, C> {
                 self.complete(id, Outcome::Lost(reason), now, wall_ms);
             }
         }
+    }
+
+    fn retain_for_late_reply(&mut self) {
+        self.diag.active -= 1;
+        let retained = self.probes.len() as u32 - self.diag.active;
+        self.diag.peak_retained = self.diag.peak_retained.max(retained);
     }
 
     fn on_timeout(&mut self, due: DueTimeout, now: Instant, wall_ms: u64) {
@@ -723,6 +763,7 @@ impl<B: Backend, C: Clock> Core<B, C> {
         probe.timed_out = true;
         probe.deadline = due.deadline + LATE_GRACE;
         let (id, epoch, deadline) = (probe.host, probe.epoch, probe.deadline);
+        self.retain_for_late_reply();
         self.scheduler.add_timeout(deadline, due.addr, due.seq);
         if self.hosts.get(&id).is_none_or(|host| host.epoch != epoch) {
             return;
@@ -812,7 +853,7 @@ impl<B: Backend, C: Clock> Core<B, C> {
                 let bucket = (dev.as_micros() as u64 / SEND_DEV_BUCKET_US) as usize;
                 self.diag.send_dev[bucket.min(SEND_DEV_BUCKETS - 1)] += 1;
                 // An old probe with this key had 64 newer probes. Its reply is not expected.
-                self.probes.insert(
+                let previous = self.probes.insert(
                     (addr, seq),
                     Probe {
                         host: due.id,
@@ -823,6 +864,10 @@ impl<B: Backend, C: Clock> Core<B, C> {
                         timed_out: false,
                     },
                 );
+                if previous.is_none_or(|probe| probe.timed_out) {
+                    self.diag.active += 1;
+                    self.diag.peak_active = self.diag.peak_active.max(self.diag.active);
+                }
                 self.scheduler.add_timeout(deadline, addr, seq);
             }
             SendOutcome::Again => {
@@ -830,6 +875,7 @@ impl<B: Backend, C: Clock> Core<B, C> {
                 self.retry_sends.push(due);
             }
             SendOutcome::Failed(reason) => {
+                self.diag.send_errors += 1;
                 host.stats.record_sent();
                 self.sends += 1;
                 self.complete(due.id, Outcome::Lost(reason), now, wall_ms);
@@ -924,6 +970,8 @@ impl<B: Backend, C: Clock> Core<B, C> {
     fn add_hosts(&mut self, configs: Vec<HostConfigWithoutId>) {
         let now = self.clock.now();
         let wall_ms = self.clock.realtime_ms();
+        self.hosts.reserve(configs.len());
+        self.order.reserve(configs.len());
         let mut batch = Vec::with_capacity(configs.len());
         for config in configs {
             if let Err(err) = config.validate() {

@@ -16,6 +16,7 @@ mod semantics;
 mod summary;
 mod table;
 mod theme;
+mod thread_time;
 
 use std::fmt::Write as _;
 use std::path::PathBuf;
@@ -25,9 +26,15 @@ use pingtool_core::Settings;
 use pingtool_core::config::{self, Paths};
 
 /// The renderer of this build. See the features in `Cargo.toml`.
-#[cfg(any(feature = "wgpu", all(windows, not(feature = "glow"))))]
+#[cfg(any(
+    feature = "wgpu",
+    all(any(windows, target_os = "macos"), not(feature = "glow"))
+))]
 const RENDERER: eframe::Renderer = eframe::Renderer::Wgpu;
-#[cfg(not(any(feature = "wgpu", all(windows, not(feature = "glow")))))]
+#[cfg(not(any(
+    feature = "wgpu",
+    all(any(windows, target_os = "macos"), not(feature = "glow"))
+)))]
 const RENDERER: eframe::Renderer = eframe::Renderer::Glow;
 
 /// Monitor many hosts with ICMP echo.
@@ -76,11 +83,15 @@ fn main() -> anyhow::Result<()> {
 
     let options = eframe::NativeOptions {
         renderer: RENDERER,
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         wgpu_options: {
             let mut setup = eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle();
+            #[cfg(windows)]
+            let default = eframe::wgpu::Backends::DX12;
+            #[cfg(target_os = "macos")]
+            let default = eframe::wgpu::Backends::METAL;
             setup.instance_descriptor.backends =
-                eframe::wgpu::Backends::from_env().unwrap_or(eframe::wgpu::Backends::DX12);
+                eframe::wgpu::Backends::from_env().unwrap_or(default);
             eframe::WgpuConfiguration {
                 wgpu_setup: setup.into(),
                 ..Default::default()

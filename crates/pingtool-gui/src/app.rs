@@ -108,19 +108,19 @@ fn write_ppm(path: &std::path::Path, image: &egui::ColorImage) -> std::io::Resul
 /// degrees (clockwise from 3 o'clock) with round caps, a dot of radius 7 in the center,
 /// and a teal dot of radius 5 at (49, 15).
 fn logo_part(x: f32, y: f32) -> u8 {
-    let dist = |cx: f32, cy: f32| ((x - cx).powi(2) + (y - cy).powi(2)).sqrt();
+    // At 4x supersampling this runs 262,144 times before the first window.
+    // Compare squared radii and omit the open upper-right quadrant of the arc.
+    let dist2 = |cx: f32, cy: f32| (x - cx).powi(2) + (y - cy).powi(2);
     const HALF: f32 = 5.5 / 2.0;
-    if dist(49.0, 15.0) <= 5.0 {
+    if dist2(49.0, 15.0) <= 5.0 * 5.0 {
         return 2;
     }
-    if dist(32.0, 32.0) <= 7.0 || dist(56.0, 32.0) <= HALF || dist(32.0, 8.0) <= HALF {
+    let r2 = dist2(32.0, 32.0);
+    if r2 <= 7.0 * 7.0 || dist2(56.0, 32.0) <= HALF * HALF || dist2(32.0, 8.0) <= HALF * HALF {
         return 1;
     }
-    let angle = (y - 32.0).atan2(x - 32.0).to_degrees().rem_euclid(360.0);
-    if (dist(32.0, 32.0) - 24.0).abs() <= HALF && angle <= 270.0 {
-        return 1;
-    }
-    0
+    let arc = (24.0 - HALF).powi(2)..=(24.0 + HALF).powi(2);
+    u8::from((x <= 32.0 || y >= 32.0) && arc.contains(&r2))
 }
 
 /// Returns the window icon: the logo of `packaging/pingtool.svg`, 128 x 128 pixels, with
@@ -224,6 +224,28 @@ fn config_of(row: &RowSnapshot) -> HostConfigWithoutId {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct FrameTiming {
+    number: u64,
+    wall: Duration,
+    thread_cpu: Option<Duration>,
+}
+
+impl FrameTiming {
+    fn log(self) {
+        let cpu = self.thread_cpu.map_or_else(
+            || "unavailable".to_owned(),
+            |t| format!("{:.6}", t.as_secs_f64() * 1000.0),
+        );
+        tracing::info!(
+            frame = self.number,
+            wall_ms = self.wall.as_secs_f64() * 1000.0,
+            thread_cpu_ms = %cpu,
+            "UI frame timing"
+        );
+    }
+}
+
 /// Values for the debug overlay.
 #[derive(Default)]
 struct Debug {
@@ -233,9 +255,9 @@ struct Debug {
     frame_starts: VecDeque<Instant>,
     /// Number of frames since the start.
     count: u64,
-    /// The longest frame time since the start.
-    max: Duration,
-    /// Number of frames above the target of 8 ms since the start.
+    /// Keep the slowest draw even when it leaves the rolling history.
+    slowest: FrameTiming,
+    /// Number of frames that took at least 8 ms since the start.
     over_target: u64,
 }
 
@@ -243,15 +265,27 @@ struct Debug {
 const FRAME_TARGET: Duration = Duration::from_millis(8);
 
 impl Debug {
-    fn record(&mut self, start: Instant, time: Duration) {
+    fn record(
+        &mut self,
+        start: Instant,
+        time: Duration,
+        thread_cpu: Option<Duration>,
+    ) -> FrameTiming {
         if self.frame_times.len() == FRAME_HISTORY {
             self.frame_times.pop_front();
         }
         self.frame_times.push_back(time);
         self.frame_starts.push_back(start);
         self.count += 1;
-        self.max = self.max.max(time);
-        self.over_target += u64::from(time > FRAME_TARGET);
+        let frame = FrameTiming {
+            number: self.count,
+            wall: time,
+            thread_cpu,
+        };
+        if time > self.slowest.wall {
+            self.slowest = frame;
+        }
+        self.over_target += u64::from(time >= FRAME_TARGET);
         while self
             .frame_starts
             .front()
@@ -259,6 +293,7 @@ impl Debug {
         {
             self.frame_starts.pop_front();
         }
+        frame
     }
 }
 
@@ -286,8 +321,6 @@ pub struct App {
     /// The dialog to open when the table has rows: settings, add, edit, or import. For
     /// screenshots.
     pub open_dialog: Option<String>,
-    /// Number of frames since the start. The log at the exit gives it.
-    frames: u64,
     /// Text buffer for numbers. The app uses it again in each frame.
     text: String,
     /// The host table.
@@ -336,6 +369,13 @@ pub struct App {
     last_dir: Option<PathBuf>,
 }
 
+/// A published snapshot is ready to draw in one pass. In egui 0.37, a zero
+/// delay schedules a second repaint to settle interactions. The shortest
+/// positive delay wakes the event loop once, without changing input handling.
+fn request_snapshot_repaint(ctx: &egui::Context) {
+    ctx.request_repaint_after_for(Duration::from_nanos(1), egui::ViewportId::ROOT);
+}
+
 impl App {
     /// Starts the engine. If the engine does not start, the app shows the start error dialog.
     pub fn new(
@@ -354,10 +394,8 @@ impl App {
             settings_broken,
         } = startup;
         let ctx = cc.egui_ctx.clone();
-        // The engine thread calls this after each publish. It is the only cause of a
-        // repaint other than user input and the watchdog of `stale_limit`.
-        let repaint = Box::new(move || ctx.request_repaint());
-        let result = Engine::start(settings.clone(), hosts, repaint);
+        let repaint = Box::new(move || request_snapshot_repaint(&ctx));
+        let result = Engine::start_with_event_dir(settings.clone(), hosts, event_dir, repaint);
         let mut app = Self::without_engine(settings);
         app.hosts_file = hosts_file;
         app.settings_file = settings_file;
@@ -373,7 +411,6 @@ impl App {
         match result {
             Ok(engine) => {
                 tracing::info!(backend = %engine.backend_info(), "The engine started");
-                engine.send(Command::SetEventDir(event_dir));
                 app.engine = Some(engine);
             }
             Err(err) => {
@@ -405,7 +442,6 @@ impl App {
             screenshot: None,
             select_target: None,
             open_dialog: None,
-            frames: 0,
             text: String::with_capacity(256),
             table,
             focus_filter: false,
@@ -458,6 +494,9 @@ impl App {
 
     /// Draws one frame.
     pub fn draw(&mut self, ui: &mut Ui) {
+        // Keep thread clock reads and logging outside the wall-time budget.
+        // Only timed test runs (--quit-after) need the extra samples.
+        let cpu_start = self.quit_after.and_then(|_| crate::thread_time::now());
         let start = Instant::now();
         if let Some(engine) = &self.engine {
             self.snapshot = engine.snapshot();
@@ -592,6 +631,8 @@ impl App {
             self.table.selection.ids = HashSet::from([row.id]);
             self.send(Command::Select(Some(row.id)));
             self.select_target = None;
+            // The table for this pass has already been drawn.
+            ui.ctx().request_repaint();
         }
         if !self.snapshot.rows.is_empty()
             && let Some(name) = self.open_dialog.take()
@@ -606,6 +647,7 @@ impl App {
                 "import" => self.pick_import(),
                 _ => {}
             }
+            ui.ctx().request_repaint();
         }
         if let Some(limit) = self.quit_after {
             let elapsed = self.started.elapsed();
@@ -630,7 +672,12 @@ impl App {
                 ui.ctx().request_repaint_after(limit - elapsed);
             }
         }
-        self.debug.record(start, start.elapsed());
+        let elapsed = start.elapsed();
+        let cpu = cpu_start.and_then(|t| crate::thread_time::now()?.checked_sub(t));
+        let frame = self.debug.record(start, elapsed, cpu);
+        if self.quit_after.is_some() && elapsed >= FRAME_TARGET {
+            frame.log();
+        }
     }
 
     fn menu_bar(&mut self, ui: &mut Ui) {
@@ -1500,14 +1547,11 @@ impl App {
                     "Frames in the last second: {}",
                     self.debug.frame_starts.len()
                 ));
-                ui.label(format!(
-                    "Frames since start: {}",
-                    ui.ctx().cumulative_frame_nr()
-                ));
+                ui.label(format!("Frames since start: {}", self.debug.count));
                 ui.label(format!("Snapshot: {}", self.snapshot.seq));
                 ui.label(format!(
-                    "Since start: max {:.2} ms, {} of {} frames above 8 ms",
-                    self.debug.max.as_secs_f64() * 1000.0,
+                    "Since start: max {:.2} ms, {} of {} frames at or above 8 ms",
+                    self.debug.slowest.wall.as_secs_f64() * 1000.0,
                     self.debug.over_target,
                     self.debug.count
                 ));
@@ -1521,17 +1565,15 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.draw(ui);
-        self.frames = ui.ctx().cumulative_frame_nr();
     }
 
-    // eframe has the glow renderer on all targets except Windows without the feature `glow`.
     // With glow, on_exit gets the OpenGL context.
-    #[cfg(any(not(windows), feature = "glow"))]
+    #[cfg(any(not(any(windows, target_os = "macos")), feature = "glow"))]
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.stop();
     }
 
-    #[cfg(all(windows, not(feature = "glow")))]
+    #[cfg(all(any(windows, target_os = "macos"), not(feature = "glow")))]
     fn on_exit(&mut self) {
         self.stop();
     }
@@ -1543,12 +1585,17 @@ impl App {
         if let Some(engine) = self.engine.take() {
             let seconds = self.started.elapsed().as_secs_f64();
             let snapshots = self.snapshot.seq;
-            let frames = self.frames;
+            // The same counter numbers the timing samples. Inside ui(), egui
+            // counts only completed frames and can run multiple passes per frame.
+            let frames = self.debug.count;
             let times = &self.debug.frame_times;
             let mean_ms =
                 (times.iter().sum::<Duration>() / times.len().max(1) as u32).as_secs_f64() * 1000.0;
-            let max_ms = self.debug.max.as_secs_f64() * 1000.0;
+            let max_ms = self.debug.slowest.wall.as_secs_f64() * 1000.0;
             let over_8ms = self.debug.over_target;
+            if self.quit_after.is_some() && over_8ms == 0 && self.debug.count > 0 {
+                self.debug.slowest.log();
+            }
             tracing::info!(
                 seconds,
                 snapshots,
@@ -2065,6 +2112,10 @@ mod tests {
         assert_eq!(logo_part(49.0, 15.0), 2, "teal dot");
         assert_eq!(logo_part(32.0, 56.0), 1, "arc at the bottom");
         assert_eq!(logo_part(8.0, 32.0), 1, "arc at the left");
+        assert_eq!(logo_part(32.0, 5.25), 1, "outer edge at the top");
+        assert_eq!(logo_part(53.25, 32.0), 1, "inner edge at the right");
+        assert_eq!(logo_part(34.75, 8.0), 1, "round cap at the top");
+        assert_eq!(logo_part(56.0, 29.25), 1, "round cap at the right");
         assert_eq!(
             logo_part(32.0 + 17.0, 32.0 - 17.0 + 8.0),
             0,
@@ -2092,10 +2143,70 @@ mod tests {
             debug.record(
                 start + Duration::from_millis(i * 10),
                 Duration::from_micros(i),
+                None,
             );
         }
         assert_eq!(debug.frame_times.len(), FRAME_HISTORY);
         assert_eq!(debug.frame_starts.len(), 101);
+    }
+
+    #[test]
+    fn a_snapshot_wakes_the_root_once_without_a_second_idle_frame() {
+        let ctx = egui::Context::default();
+        let draw = || {
+            let mut output = ctx.run_ui(Default::default(), |_| {});
+            output.textures_delta.clear();
+            output.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+        };
+        // Let egui finish its startup repaints before the engine publishes.
+        for _ in 0..3 {
+            draw();
+        }
+        let (send, receive) = std::sync::mpsc::channel();
+        ctx.set_request_repaint_callback(move |info| {
+            send.send((info.viewport_id, info.delay)).unwrap();
+        });
+        for _ in 0..3 {
+            request_snapshot_repaint(&ctx);
+            let (viewport, delay) = receive.try_recv().unwrap();
+            assert_eq!(viewport, egui::ViewportId::ROOT);
+            assert!(delay <= Duration::from_millis(1));
+            assert!(draw() > Duration::ZERO);
+            assert!(receive.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn frame_timing_counts_each_draw_including_a_second_layout_pass() {
+        let ctx = egui::Context::default();
+        let mut app = App::without_engine(Settings::default());
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            app.draw(ui);
+            if app.debug.count == 1 {
+                ui.ctx().request_discard("repeat the first layout");
+            }
+        });
+        output.textures_delta.clear();
+        assert_eq!(ctx.cumulative_frame_nr(), 1);
+        assert_eq!(app.debug.count, 2);
+        assert_eq!(app.debug.frame_times.len(), 2);
+    }
+
+    #[test]
+    fn frame_budget_uses_wall_time_and_keeps_the_matching_cpu_sample() {
+        let mut debug = Debug::default();
+        let start = Instant::now();
+        let cpu = Duration::from_millis(1);
+        debug.record(start, FRAME_TARGET, None);
+        assert_eq!(debug.over_target, 1);
+        debug.record(start, Duration::from_millis(10), Some(cpu));
+        for _ in 0..FRAME_HISTORY {
+            debug.record(start, Duration::from_millis(2), None);
+        }
+        assert_eq!(debug.over_target, 2);
+        assert_eq!(debug.slowest.number, 2);
+        assert_eq!(debug.slowest.wall, Duration::from_millis(10));
+        assert_eq!(debug.slowest.thread_cpu, Some(cpu));
     }
 
     #[test]
